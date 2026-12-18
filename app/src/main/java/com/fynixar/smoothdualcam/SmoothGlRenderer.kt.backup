@@ -1,0 +1,1977 @@
+package com.fynixar.smoothdualcam
+
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.EGLExt
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.util.AttributeSet
+import android.util.Log
+import android.util.Size
+import android.view.Surface
+import android.hardware.SensorEvent
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.microedition.khronos.egl.EGL10
+import javax.microedition.khronos.egl.EGLConfig as KhronosEglConfig
+import javax.microedition.khronos.egl.EGLDisplay as KhronosEglDisplay
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.roundToInt
+
+class AspectRatioGlSurfaceView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null
+) : GLSurfaceView(context, attrs) {
+
+    private var aspectRatioW = 9
+    private var aspectRatioH = 16
+
+    fun setPreviewAspectRatio(widthRatio: Int, heightRatio: Int) {
+        if (aspectRatioW != widthRatio || aspectRatioH != heightRatio) {
+            aspectRatioW = widthRatio
+            aspectRatioH = heightRatio
+            requestLayout()
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val availWidth = MeasureSpec.getSize(widthMeasureSpec)
+        val availHeight = MeasureSpec.getSize(heightMeasureSpec)
+        if (availWidth <= 0 || availHeight <= 0) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            return
+        }
+
+        // 9:16 portrait in Video Mode; 3:4 portrait in Photo Mode (matching 1440x1080 sensor preview)
+        val targetW: Int
+        val targetH: Int
+        if (availWidth * aspectRatioH <= availHeight * aspectRatioW) {
+            targetW = availWidth
+            targetH = (availWidth * aspectRatioH.toFloat() / aspectRatioW.toFloat()).roundToInt()
+        } else {
+            targetH = availHeight
+            targetW = (availHeight * aspectRatioW.toFloat() / aspectRatioH.toFloat()).roundToInt()
+        }
+        setMeasuredDimension(targetW, targetH)
+    }
+}
+
+data class ParallaxCalibration(
+    val farDiopter: Float = 0.15f,
+    val farOffsetX: Float = 0.0f,
+    val farOffsetY: Float = -0.015f,
+    val farScale: Float = 1.68f,
+    val nearDiopter: Float = 2.50f,
+    val nearOffsetX: Float = 0.0f,
+    val nearOffsetY: Float = -0.087f,
+    val nearScale: Float = 1.68f
+)
+
+/** Snapshot rentang fokus terkalibrasi untuk ditampilkan di panel kalibrasi. */
+data class FocusRangeState(
+    val smoothedDiopter: Float,
+    val clampedDiopter: Float,
+    val farDiopter: Float,
+    val effectiveNearDiopter: Float,
+    val tFocus: Float
+)
+
+class SmoothGlRenderer(
+    private val glSurfaceView: GLSurfaceView,
+    private val onSurfacesReady: (wideSurface: Surface, ultraSurface: Surface) -> Unit,
+    private val onRenderedZoomChanged: (renderedZoom: Float) -> Unit
+) : GLSurfaceView.Renderer {
+
+    private var programId = 0
+    private var texWide = 0
+    private var texUltra = 0
+
+    private var aPositionHandle = 0
+    private var aTexCoordHandle = 0
+    private var uMvpMatrixHandle = 0
+    private var uEisMatrixHandle = 0
+    private var uWideTexMatrixHandle = 0
+    private var uUltraTexMatrixHandle = 0
+    private var uWideTexHandle = 0
+    private var uUltraTexHandle = 0
+    private var uRenderModeHandle = 0
+    private var uUltraScaleHandle = 0
+    private var uUltraOffsetHandle = 0
+    private var uWideAlphaHandle = 0
+    private var uEdgeFeatherHandle = 0
+
+    @Volatile
+    private var stWide: SurfaceTexture? = null
+    @Volatile
+    private var stUltra: SurfaceTexture? = null
+    private var surfaceWide: Surface? = null
+    private var surfaceUltra: Surface? = null
+
+    private var viewWidth = 0
+    private var viewHeight = 0
+
+    @Volatile
+    private var currentStreamSize = Size(1920, 1080)
+    @Volatile
+    private var wideSensorOrientation = 90
+    @Volatile
+    private var ultraSensorOrientation = 90
+    @Volatile
+    private var minAllowedZoom: Float = MIN_ZOOM
+
+    // Single unified logarithmic zoom animation state machine
+    private val zoomLock = Any()
+    private var startLogZoom = 0.0f
+    private var targetLogZoom = 0.0f
+    private var renderedLogZoom = 0.0f
+    private var prevRenderedLogZoom = 0.0f
+    private var animElapsed = 0.0f
+    private var animDuration = 0.0f
+    private var animGeneration = 0L
+    @Volatile
+    private var isAnimating = false
+    private var lastFrameTimeNs = 0L
+
+    @Volatile
+    var renderedZoom: Float = DEFAULT_ZOOM
+        private set
+
+    @Volatile
+    private var displayedIsUltra: Boolean = false
+
+    private var lastReportedZoomNs = 0L
+    private var lastReportedZoom = DEFAULT_ZOOM
+    @Volatile
+    private var notifiedSettledZoom = true
+
+    @Volatile
+    var focusDiopters: Float = 0.0f
+        private set
+
+    @Volatile
+    private var hasDiopterTarget = false
+    @Volatile
+    private var targetDiopter: Float = 0.0f
+    @Volatile
+    private var hasSmoothedDiopter = false
+    @Volatile
+    private var smoothedDiopter: Float = 0.0f
+
+    /** Diopter fokus yang sudah dihaluskan (dipakai UI & penguncian acuan kalibrasi). */
+    val smoothedFocusDiopters: Float
+        get() = focusDiopters
+
+    /** True setelah renderer menerima minimal satu sampel fokus dari sensor Wide. */
+    val hasFocusEstimate: Boolean
+        get() = hasSmoothedDiopter
+
+    // 2-Point Parallax Calibration + Onion-Skin live preview state
+    @Volatile
+    var calibration: ParallaxCalibration = ParallaxCalibration()
+
+    @Volatile
+    var isCalibrationMode: Boolean = false
+        private set
+
+    /** True = Cek Parallax otomatis (mengikuti tFocus), false = Kalibrasi statis per tab. */
+    @Volatile
+    var isParallaxCheckMode: Boolean = false
+        private set
+
+    @Volatile
+    var isPhotoMode: Boolean = false
+
+    // EIS State
+    @Volatile
+    var isEisEnabled: Boolean = true
+
+    // GyroPath ring buffer (1024 samples, zero-allocation)
+    private val GYRO_RING_SIZE = 1024
+    private val gyroTs = LongArray(GYRO_RING_SIZE)
+    private val gyroCorr = FloatArray(GYRO_RING_SIZE * 3)  // [pitch, yaw, roll] for each sample
+    private val aPitch = FloatArray(GYRO_RING_SIZE)
+    private val aYaw = FloatArray(GYRO_RING_SIZE)
+    private val aRoll = FloatArray(GYRO_RING_SIZE)
+    private val sPitch = FloatArray(GYRO_RING_SIZE)
+    private val sYaw = FloatArray(GYRO_RING_SIZE)
+    private val sRoll = FloatArray(GYRO_RING_SIZE)
+    private val wAbs = FloatArray(GYRO_RING_SIZE)
+    private val prevW = FloatArray(GYRO_RING_SIZE)
+    private var gyroHead = -1
+    private var lastGyroT = 0L
+    private var gyroOffsetNs = 8_000_000L  // +8 ms half-exposure offset
+
+    // Video-mode frame timestamps for interpolation
+    private var frameTsNs = 0L
+
+    // Integrated gyro angles (for stabilization)
+    private var integratedPitch = 0.0f
+    private var integratedYaw = 0.0f
+    private var integratedRoll = 0.0f
+    private var lastGyroTimestampNs = 0L
+
+    // Stabilized angles for immediate use by onDrawFrame()
+    @Volatile
+    var stabilizedPitch = 0.0f
+    @Volatile
+    var stabilizedYaw = 0.0f
+    @Volatile
+    var stabilizedRoll = 0.0f
+
+    // Lens state
+    private var committedIsWide = true
+    @Volatile
+    var isEisEnabled: Boolean = true
+
+    @Volatile
+    var onRequestRender: (() -> Unit)? = null
+
+    @Volatile
+    var onZoomSettled: ((settledZoom: Float) -> Unit)? = null
+
+    @Volatile
+    private var isCrossFading: Boolean = false
+    private var fadeMix = 0.0f
+    // 0.0 = hard-cut / tanpa crossfade; 1.0 = crossfade antar-lensa sedang aktif.
+    // Mode Video selalu memaksa nilai ini 0.0.
+    @Volatile
+    private var fadeAlpha = 0.0f
+    private var lensSwitchInitialized = false
+    private var lastIsWideActive = true
+    @Volatile
+    private var lensSwitchProgress = 1.0f
+    private var switchingToWide = true
+    @Volatile
+    private var isPresetJump: Boolean = false
+    @Volatile
+    private var lastJumpLogDistance: Float = 0.0f
+    private var useScalingTransition: Boolean = false
+
+    @Volatile
+    private var pendingPhotoCapture: ((ByteBuffer, Int, Int) -> Unit)? = null
+    private val captureMvpMatrix = FloatArray(16)
+    private val wideOffsetMatrix = FloatArray(16)
+    private val wideOffsetBaseMvp = FloatArray(16)
+    private val zoomMatrix = FloatArray(16)
+    private val finalMvpWide = FloatArray(16)
+
+    @Volatile
+    var calibLiveOffsetX: Float = 0.0f
+    @Volatile
+    var calibLiveOffsetY: Float = -0.015f
+    @Volatile
+    var calibLiveScale: Float = 1.68f
+
+    private val stMatrixWide = FloatArray(16)
+    private val stMatrixUltra = FloatArray(16)
+    private val wideAspectMatrix = FloatArray(16)
+    private val ultraAspectMatrix = FloatArray(16)
+    private val encoderRotateMatrix = FloatArray(16)
+    private val finalEncoderMvpMatrix = FloatArray(16)
+
+    // Recording EGL state (used strictly on GLThread)
+    private var eglConfig: EGLConfig? = null
+    private var encoderInputSurface: Surface? = null
+    private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    @Volatile
+    private var isRecording = false
+    @Volatile
+    private var recordingStartTimeNs = 0L
+    @Volatile
+    private var encoderVideoWidth = VideoRecorder.VIDEO_WIDTH
+    @Volatile
+    private var encoderVideoHeight = VideoRecorder.VIDEO_HEIGHT
+    @Volatile
+    private var targetFps = 30
+    @Volatile
+    private var recordMinIntervalNs = RECORD_MIN_INTERVAL_30FPS_NS
+    @Volatile
+    private var recordConstantStepNs = RECORD_STEP_30FPS_NS
+    private var lastEncodedRealNs = 0L
+    private var nextEncodeTargetNs = 0L
+    private var lastVideoPtsNs = -1L
+
+    private val hasPendingWideFrame = AtomicBoolean(false)
+    private val hasPendingUltraFrame = AtomicBoolean(false)
+    @Volatile
+    private var hasReceivedWideFrame = false
+    @Volatile
+    private var hasReceivedUltraFrame = false
+
+    // Timestamp-matched Hybrid ISP Zoom ring buffers (populated by Camera2 onCaptureStarted/Completed)
+    private val ispZoomLock = Any()
+    private val wideZoomRingTimestamps = LongArray(ISP_ZOOM_RING_SIZE)
+    private val wideZoomRingValues = FloatArray(ISP_ZOOM_RING_SIZE) { 1.0f }
+    private var wideZoomRingHead = 0
+    private val ultraZoomRingTimestamps = LongArray(ISP_ZOOM_RING_SIZE)
+    private val ultraZoomRingValues = FloatArray(ISP_ZOOM_RING_SIZE) { 1.0f }
+    private var ultraZoomRingHead = 0
+    private var currentWideFrameIspZoom = 1.0f
+    private var currentUltraFrameIspZoom = 1.0f
+
+    private val vertexBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(QUAD_VERTICES.size * FLOAT_SIZE_BYTES)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(QUAD_VERTICES)
+            position(0)
+        }
+
+    private val texCoordBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(QUAD_TEX_COORDS.size * FLOAT_SIZE_BYTES)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(QUAD_TEX_COORDS)
+            position(0)
+        }
+
+    init {
+        Matrix.setIdentityM(stMatrixWide, 0)
+        Matrix.setIdentityM(stMatrixUltra, 0)
+        Matrix.setIdentityM(wideAspectMatrix, 0)
+        Matrix.setIdentityM(ultraAspectMatrix, 0)
+        Matrix.setIdentityM(finalEncoderMvpMatrix, 0)
+        // Rotate +90 deg CCW so upright 9:16 portrait image fits 1920x1080 landscape encoder surface
+        Matrix.setRotateM(encoderRotateMatrix, 0, 90f, 0f, 0f, 1f)
+    }
+
+    fun setUltrawideEnabled(enabled: Boolean) {
+        minAllowedZoom = if (enabled) MIN_ZOOM else 1.0f
+        if (!enabled && renderedZoom < 1.0f) {
+            setZoomImmediate(1.0f)
+        }
+    }
+
+    /** Enable/disable EIS (Gyro-based Electronic Image Stabilization). */
+    fun updateEisEnabled(enabled: Boolean) {
+        isEisEnabled = enabled
+        if (enabled) {
+            // Reset integrated angles when enabling
+            integratedPitch = 0.0f
+            integratedYaw = 0.0f
+            integratedRoll = 0.0f
+            lastGyroTimestampNs = 0L
+        }
+        requestRenderSafely()
+    }
+
+    /** Process gyroscope data from MainActivity sensor listener. Called on gyro thread (200 Hz). */
+    fun onGyroData(event: SensorEvent) {
+        val wx = event.values[0]
+        val wy = event.values[1]
+        val wz = event.values[2]
+
+        // dt clamp [0.5 ms, 50 ms] to avoid spikes / stalls
+        val dt = if (lastGyroTimestampNs > 0) {
+            ((event.timestamp - lastGyroTimestampNs) * 1e-9f).coerceIn(0.0005f, 0.05f)
+        } else 0.005f
+        lastGyroTimestampNs = event.timestamp
+
+        // Only process if EIS is active and we're in video mode (not photo/calibration)
+        if (!isEisEnabled || isPhotoMode || isCalibrationMode) {
+            lastGyroTimestampNs = event.timestamp
+            return
+        }
+
+        // Trapezoidal integration with adaptive low-pass (s) and high-pass (a = raw - s)
+        val h = gyroHead + 1
+        val h3 = h * 3
+        gyroHead = h and (GYRO_RING_SIZE - 1) // modulo 1024
+        gyroTs[gyroHead] = event.timestamp
+        gyroCorr[h * 3] = 0f
+        gyroCorr[h * 3 + 1] = 0f
+        gyroCorr[h * 3 + 2] = 0f
+
+        val dt = (event.timestamp - lastGyroTimestampNs) * 1e-9f
+        lastGyroTimestampNs = event.timestamp
+
+        // 1) Trapezoidal integration of raw angles
+        val prev = (gyroHead - 1) and (GYRO_RING_SIZE - 1)
+        val prev3 = ((gyroHead - 1) and (GYRO_RING_SIZE - 1)) * 3
+        val dtClamped = ((event.timestamp - lastGyroTimestampNs) * 1e-9f).coerceIn(0.0005f, 0.05f)
+
+        aPitch[gyroHead] = aPitch[(gyroHead - 1) and (GYRO_RING_SIZE - 1)] + 0.5f * (event.values[0] + prevW[((gyroHead - 1) and (GYRO_RING_SIZE - 1)) * 3]) * dtClamped
+        aYaw[gyroHead] = aYaw[(gyroHead - 1) and (GYRO_RING_SIZE - 1)] + 0.5f * (event.values[1] + prevW[((gyroHead - 1) and (GYRO_RING_SIZE - 1)) * 3 + 1]) * dtClamped
+        aRoll[gyroHead] = aRoll[(gyroHead - 1) and (GYRO_RING_SIZE - 1)] + 0.5f * (event.values[2] + prevW[((gyroHead - 1) and (GYRO_RING_SIZE - 1)) * 3 + 2]) * dtClamped
+
+        // 2) Track smoothed angular speed (for adaptive cutoff)
+        val wx = event.values[0]
+        val wy = event.values[1]
+        val wz = event.values[2]
+        wAbs[gyroHead] += (kotlin.math.abs(wx) - wAbs[gyroHead]) * (dt * 31f).coerceAtMost(1f)
+        wAbs[gyroHead] += (kotlin.math.abs(wy) - wAbs[gyroHead]) * (dt * 31f).coerceAtMost(1f)
+        wAbs[gyroHead] += (kotlin.math.abs(wz) - wAbs[gyroHead]) * (dt * 31f).coerceAtMost(1f)
+
+        // 3) Adaptive low-pass filter (path s) with error-driven cutoff
+        val limitPitch = 0.12f
+        val limitYaw = 0.12f
+        val limitRoll = 0.05f
+        val fcMin = 0.5f
+        val beta = 3.0f
+        val gamma = 6.0f
+
+        // Pitch
+        val errP = aPitch[gyroHead] - sPitch[gyroHead]
+        val fcP = 0.5f + 3.0f * wAbs[gyroHead] + 6.0f * maxOf(0f, kotlin.math.abs(errP) / 0.12f - 0.6f)
+        val alphaP = 1f - kotlin.math.exp(-6.2832f * fcP * dtClamped)
+        sPitch[gyroHead] = sPitch[(gyroHead - 1) and (GYRO_RING_SIZE - 1)] + errP * alphaP
+
+        // Yaw
+        val errY = aYaw[gyroHead] - sYaw[gyroHead]
+        val fcY = 0.5f + 3.0f * wAbs[gyroHead] + 6.0f * maxOf(0f, kotlin.math.abs(errY) / 0.12f - 0.6f)
+        val alphaY = 1f - kotlin.math.exp(-6.2832f * fcY * dtClamped)
+        sYaw[gyroHead] = sYaw[(gyroHead - 1) and (GYRO_RING_SIZE - 1)] + errY * alphaY
+
+        // Roll
+        val errR = aRoll[gyroHead] - sRoll[gyroHead]
+        val fcR = 0.5f + 3.0f * wAbs[gyroHead] + 6.0f * maxOf(0f, kotlin.math.abs(errR) / 0.05f - 0.6f)
+        val alphaR = 1f - kotlin.math.exp(-6.2832f * fcR * dtClamped)
+        sRoll[gyroHead] = sRoll[(gyroHead - 1) and (GYRO_RING_SIZE - 1)] + errR * alphaR
+
+        // Store high-frequency correction for this frame
+        gyroCorr[gyroHead * 3] = aPitch[gyroHead] - sPitch[gyroHead]
+        gyroCorr[gyroHead * 3 + 1] = aYaw[gyroHead] - sYaw[gyroHead]
+        gyroCorr[gyroHead * 3 + 2] = aRoll[gyroHead] - sRoll[gyroHead]
+
+        // 4) Update stabilized angles (smooth path)
+        stabilizedPitch = sPitch[gyroHead]
+        stabilizedYaw = sYaw[gyroHead]
+        stabilizedRoll = sRoll[gyroHead]
+
+        prevW[gyroHead * 3] = event.values[0]
+        prevW[gyroHead * 3 + 1] = event.values[1]
+        prevW[gyroHead * 3 + 2] = event.values[2]
+    }
+
+    private fun requestRenderSafely() {
+        try {
+            val cb = onRequestRender
+            if (cb != null) {
+                cb.invoke()
+            } else {
+                glSurfaceView.requestRender()
+            }
+        } catch (_: NullPointerException) {
+            // GLSurfaceView.setRenderer() has not created GLThread yet
+        }
+    }
+
+    fun isZoomTransitionActive(): Boolean {
+        synchronized(zoomLock) {
+            return isAnimating || (!isCalibrationMode && lensSwitchProgress < 1.0f)
+        }
+    }
+
+    fun setZoomImmediate(zoom: Float) {
+        val clamped = zoom.coerceIn(minAllowedZoom, MAX_ZOOM)
+        val logZ = ln(clamped)
+        synchronized(zoomLock) {
+            animGeneration++
+            startLogZoom = logZ
+            targetLogZoom = logZ
+            renderedLogZoom = logZ
+            animElapsed = 0.0f
+            animDuration = 0.0f
+            isAnimating = false
+            lastFrameTimeNs = 0L
+            notifiedSettledZoom = false
+        }
+        isPresetJump = false
+        lastJumpLogDistance = 0.0f
+        useScalingTransition = false
+        fadeAlpha = 0.0f
+        val wideActive = clamped >= 1.0f
+        lensSwitchInitialized = true
+        lastIsWideActive = wideActive
+        lensSwitchProgress = 1.0f
+        switchingToWide = wideActive
+        isCrossFading = false
+        fadeAlpha = 0.0f
+        renderedZoom = clamped
+        displayedIsUltra = clamped < 1.0f
+        requestRenderSafely()
+    }
+
+    fun setManualZoom(targetZoom: Float) {
+        val clamped = targetZoom.coerceIn(minAllowedZoom, MAX_ZOOM)
+        val targetLog = ln(clamped)
+        isPresetJump = false
+        lastJumpLogDistance = 0.0f
+        val shouldRunContinuous: Boolean
+        synchronized(zoomLock) {
+            animGeneration++
+            if (!isAnimating) {
+                lastFrameTimeNs = 0L
+            }
+            startLogZoom = renderedLogZoom
+            targetLogZoom = targetLog
+            notifiedSettledZoom = false
+            if (abs(targetLogZoom - startLogZoom) < 0.001f) {
+                renderedLogZoom = targetLogZoom
+                animElapsed = 0.0f
+                animDuration = 0.0f
+                isAnimating = false
+            } else {
+                animElapsed = 0.0f
+                animDuration = MANUAL_SMOOTH_DURATION_SEC
+                isAnimating = true
+            }
+            shouldRunContinuous = isAnimating || (!isCalibrationMode && lensSwitchProgress < 1.0f)
+        }
+        if (shouldRunContinuous && glSurfaceView.renderMode != GLSurfaceView.RENDERMODE_CONTINUOUSLY) {
+            glSurfaceView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+        }
+        requestRenderSafely()
+    }
+
+    fun setManualZoomTarget(zoom: Float) = setManualZoom(zoom)
+
+    fun animateZoomTo(targetZoom: Float) {
+        val clamped = targetZoom.coerceIn(minAllowedZoom, MAX_ZOOM)
+        val targetLog = ln(clamped)
+        val shouldRunContinuous: Boolean
+        synchronized(zoomLock) {
+            animGeneration++
+            lastFrameTimeNs = 0L
+            startLogZoom = renderedLogZoom
+            targetLogZoom = targetLog
+            val logDelta = kotlin.math.abs(targetLogZoom - startLogZoom)
+            lastJumpLogDistance = logDelta
+            isPresetJump = true
+            notifiedSettledZoom = false
+            if (logDelta < 0.001f) {
+                renderedLogZoom = targetLogZoom
+                animElapsed = 0.0f
+                animDuration = 0.0f
+                isAnimating = false
+            } else {
+                animElapsed = 0.0f
+                animDuration = (0.28f + logDelta * 0.20f).coerceIn(0.28f, 0.52f)
+                isAnimating = true
+            }
+            shouldRunContinuous = isAnimating || (!isCalibrationMode && lensSwitchProgress < 1.0f)
+        }
+        if (shouldRunContinuous && glSurfaceView.renderMode != GLSurfaceView.RENDERMODE_CONTINUOUSLY) {
+            glSurfaceView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+        }
+        requestRenderSafely()
+    }
+
+    fun setPhotoModeEnabled(enabled: Boolean) {
+        isPhotoMode = enabled
+        if (!enabled) {
+            // Mode Video: paksa kondisi hard-cut sejak frame berikutnya.
+            isCrossFading = false
+            fadeAlpha = 0.0f
+            lensSwitchProgress = 1.0f
+            lastIsWideActive = renderedZoom >= 1.0f
+            switchingToWide = lastIsWideActive
+            useScalingTransition = false
+            fadeMix = if (renderedZoom < 1.0f) 1.0f else 0.0f
+        }
+        requestRenderSafely()
+    }
+
+    fun capturePhotoFrame(callback: (ByteBuffer, Int, Int) -> Unit) {
+        pendingPhotoCapture = callback
+        requestRenderSafely()
+    }
+
+    fun setCalibrationModeEnabled(enabled: Boolean, parallaxCheckMode: Boolean = false) {
+        isCalibrationMode = enabled
+        isParallaxCheckMode = enabled && parallaxCheckMode
+        requestRenderSafely()
+    }
+
+    fun recordFrameIspZoom(
+        lens: Camera2Controller.Lens,
+        sensorTimestampNs: Long,
+        zoomRatio: Float
+    ) {
+        if (sensorTimestampNs <= 0L) return
+        val clamped = zoomRatio.coerceAtLeast(1.0f)
+        synchronized(ispZoomLock) {
+            val tsRing = if (lens == Camera2Controller.Lens.WIDE) wideZoomRingTimestamps else ultraZoomRingTimestamps
+            val valRing = if (lens == Camera2Controller.Lens.WIDE) wideZoomRingValues else ultraZoomRingValues
+            // Update in place if onCaptureStarted already inserted this timestamp
+            for (i in 0 until ISP_ZOOM_RING_SIZE) {
+                if (tsRing[i] == sensorTimestampNs) {
+                    valRing[i] = clamped
+                    return
+                }
+            }
+            if (lens == Camera2Controller.Lens.WIDE) {
+                tsRing[wideZoomRingHead] = sensorTimestampNs
+                valRing[wideZoomRingHead] = clamped
+                wideZoomRingHead = (wideZoomRingHead + 1) % ISP_ZOOM_RING_SIZE
+            } else {
+                tsRing[ultraZoomRingHead] = sensorTimestampNs
+                valRing[ultraZoomRingHead] = clamped
+                ultraZoomRingHead = (ultraZoomRingHead + 1) % ISP_ZOOM_RING_SIZE
+            }
+        }
+    }
+
+    private fun resolveFrameIspZoom(
+        lens: Camera2Controller.Lens,
+        sensorTimestampNs: Long,
+        fallbackZoom: Float
+    ): Float {
+        if (sensorTimestampNs <= 0L) return fallbackZoom
+        synchronized(ispZoomLock) {
+            val tsRing = if (lens == Camera2Controller.Lens.WIDE) wideZoomRingTimestamps else ultraZoomRingTimestamps
+            val valRing = if (lens == Camera2Controller.Lens.WIDE) wideZoomRingValues else ultraZoomRingValues
+            for (i in 0 until ISP_ZOOM_RING_SIZE) {
+                if (tsRing[i] == sensorTimestampNs) {
+                    return valRing[i]
+                }
+            }
+            return fallbackZoom
+        }
+    }
+
+    private fun resetIspZoomHistory() {
+        synchronized(ispZoomLock) {
+            wideZoomRingTimestamps.fill(0L)
+            wideZoomRingValues.fill(1.0f)
+            wideZoomRingHead = 0
+            ultraZoomRingTimestamps.fill(0L)
+            ultraZoomRingValues.fill(1.0f)
+            ultraZoomRingHead = 0
+        }
+        currentWideFrameIspZoom = 1.0f
+        currentUltraFrameIspZoom = 1.0f
+    }
+
+    private data class ActiveParallax(
+        val offsetX: Float,
+        val offsetY: Float,
+        val scaleRatio: Float,
+        val tFocus: Float,
+        val clampedDiopter: Float,
+        val effectiveNearDiopter: Float
+    )
+
+    /**
+     * Himpunan rentang fokus [farDiopter, effectiveNear]. Nilai di luar himpunan
+     * di-clamp ke batasnya; nilai di dalam diinterpolasi linier ke parameter parallax.
+     */
+    private fun resolveActiveParallax(
+        calibration: ParallaxCalibration,
+        diopter: Float
+    ): ActiveParallax {
+        val effectiveNear = if (calibration.nearDiopter <= calibration.farDiopter) {
+            calibration.farDiopter + FOCUS_RANGE_FALLBACK_SPAN
+        } else {
+            calibration.nearDiopter
+        }
+        val span = (effectiveNear - calibration.farDiopter).coerceAtLeast(1e-4f)
+        val tFocus: Float
+        val clampedDiopter: Float
+        when {
+            diopter <= calibration.farDiopter -> {
+                tFocus = 0f
+                clampedDiopter = calibration.farDiopter
+            }
+            diopter >= effectiveNear -> {
+                tFocus = 1f
+                clampedDiopter = effectiveNear
+            }
+            else -> {
+                tFocus = ((diopter - calibration.farDiopter) / span).coerceIn(0f, 1f)
+                clampedDiopter = diopter
+            }
+        }
+        return ActiveParallax(
+            offsetX = calibration.farOffsetX +
+                (calibration.nearOffsetX - calibration.farOffsetX) * tFocus,
+            offsetY = calibration.farOffsetY +
+                (calibration.nearOffsetY - calibration.farOffsetY) * tFocus,
+            scaleRatio = calibration.farScale +
+                (calibration.nearScale - calibration.farScale) * tFocus,
+            tFocus = tFocus,
+            clampedDiopter = clampedDiopter,
+            effectiveNearDiopter = effectiveNear
+        )
+    }
+
+    /** Snapshot rentang fokus untuk status panel kalibrasi. */
+    fun focusRangeState(diopter: Float): FocusRangeState {
+        val cal = calibration
+        val active = resolveActiveParallax(cal, diopter)
+        return FocusRangeState(
+            smoothedDiopter = diopter,
+            clampedDiopter = active.clampedDiopter,
+            farDiopter = cal.farDiopter,
+            effectiveNearDiopter = active.effectiveNearDiopter,
+            tFocus = active.tFocus
+        )
+    }
+
+    fun updateCalibrationSliders(offsetX: Float, offsetY: Float, scale: Float) {
+        calibLiveOffsetX = offsetX.coerceIn(-0.25f, 0.25f)
+        calibLiveOffsetY = offsetY.coerceIn(-0.25f, 0.25f)
+        calibLiveScale = scale.coerceIn(1.45f, 1.95f)
+        // Mode statis memakai nilai tab aktif ini secara tetap; mode Cek Parallax
+        // memakai nilai tFocus dan tetap di-refresh lewat requestRender di bawah.
+        requestRenderSafely()
+    }
+
+    fun getCurrentEffectiveUltraScale(zoom: Float): Float {
+        val active = resolveActiveParallax(calibration, focusDiopters)
+        // Both Photo and Video modes use the same normalized progression for ultrawide range
+        val uProgress = ((zoom - MIN_ZOOM) / (1.0f - MIN_ZOOM)).coerceIn(0f, 1f)
+        return 1.0f + (active.scaleRatio - 1.0f) * uProgress
+    }
+
+    fun setFocusDiopters(diopters: Float) {
+        val clamped = diopters.coerceIn(0f, 10f)
+        // Selalu perbarui target agar perubahan fokus yang bergerak perlahan
+        // (langkah < deadband per frame) tidak pernah "beku" di nilai lama.
+        hasDiopterTarget = true
+        targetDiopter = clamped
+        if (abs(smoothedDiopter - clamped) >= DIOPTER_DEADBAND) {
+            requestRenderSafely()
+        }
+    }
+
+    /** Alias untuk Camera2Controller.onWideFocusDistanceChanged → renderer */
+    fun updateFocusDiopter(diopters: Float) = setFocusDiopters(diopters)
+
+    fun setStreamSize(size: Size) {
+        currentStreamSize = size
+        stWide?.setDefaultBufferSize(size.width, size.height)
+        stUltra?.setDefaultBufferSize(size.width, size.height)
+        glSurfaceView.queueEvent {
+            updateAspectMatrices()
+        }
+    }
+
+    fun setCameraSessionArmed(lens: Camera2Controller.Lens, sensorOrientationDegrees: Int) {
+        if (lens == Camera2Controller.Lens.WIDE) {
+            wideSensorOrientation = sensorOrientationDegrees
+        } else {
+            ultraSensorOrientation = sensorOrientationDegrees
+        }
+        glSurfaceView.queueEvent {
+            updateAspectMatrices()
+        }
+    }
+
+    fun setTargetFps(fps: Int) {
+        targetFps = if (fps <= 24) 24 else 30
+        if (fps <= 24) {
+            recordMinIntervalNs = RECORD_MIN_INTERVAL_24FPS_NS
+            recordConstantStepNs = RECORD_STEP_24FPS_NS
+        } else {
+            recordMinIntervalNs = RECORD_MIN_INTERVAL_30FPS_NS
+            recordConstantStepNs = RECORD_STEP_30FPS_NS
+        }
+    }
+
+    fun startRecording(
+        inputSurface: Surface,
+        startTimeNs: Long,
+        width: Int = currentStreamSize.width,
+        height: Int = currentStreamSize.height
+    ) {
+        glSurfaceView.queueEvent {
+            destroyEncoderEglSurface()
+            encoderInputSurface = inputSurface
+            recordingStartTimeNs = startTimeNs
+            encoderVideoWidth = width
+            encoderVideoHeight = height
+            lastEncodedRealNs = 0L
+            nextEncodeTargetNs = 0L
+            lastVideoPtsNs = -1L
+            isRecording = true
+            glSurfaceView.requestRender()
+        }
+    }
+
+    fun stopRecordingSync() {
+        val latch = CountDownLatch(1)
+        isRecording = false
+        glSurfaceView.queueEvent {
+            try {
+                destroyEncoderEglSurface()
+                encoderInputSurface = null
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(1000L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    fun release() {
+        val latch = CountDownLatch(1)
+        isRecording = false
+        glSurfaceView.queueEvent {
+            try {
+                destroyEncoderEglSurface()
+                encoderInputSurface = null
+
+                surfaceWide?.release()
+                surfaceWide = null
+                surfaceUltra?.release()
+                surfaceUltra = null
+
+                stWide?.setOnFrameAvailableListener(null)
+                stWide?.release()
+                stWide = null
+
+                stUltra?.setOnFrameAvailableListener(null)
+                stUltra?.release()
+                stUltra = null
+
+                val textures = intArrayOf(texWide, texUltra).filter { it != 0 }.toIntArray()
+                if (textures.isNotEmpty()) {
+                    GLES20.glDeleteTextures(textures.size, textures, 0)
+                }
+                texWide = 0
+                texUltra = 0
+
+                if (programId != 0) {
+                    GLES20.glDeleteProgram(programId)
+                    programId = 0
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(600L, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: KhronosEglConfig?) {
+        GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f)
+
+        eglConfig = resolveRecordableEglConfig()
+
+        programId = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        aPositionHandle = GLES20.glGetAttribLocation(programId, "aPosition")
+        aTexCoordHandle = GLES20.glGetAttribLocation(programId, "aTexCoord")
+        uMvpMatrixHandle = GLES20.glGetUniformLocation(programId, "uMvpMatrix")
+        uEisMatrixHandle = GLES20.glGetUniformLocation(programId, "uEisMatrix")
+        uWideTexMatrixHandle = GLES20.glGetUniformLocation(programId, "uWideTexMatrix")
+        uUltraTexMatrixHandle = GLES20.glGetUniformLocation(programId, "uUltraTexMatrix")
+        uWideTexHandle = GLES20.glGetUniformLocation(programId, "uWideTex")
+        uUltraTexHandle = GLES20.glGetUniformLocation(programId, "uUltraTex")
+        uRenderModeHandle = GLES20.glGetUniformLocation(programId, "uRenderMode")
+        uUltraScaleHandle = GLES20.glGetUniformLocation(programId, "uUltraScale")
+        uUltraOffsetHandle = GLES20.glGetUniformLocation(programId, "uUltraOffset")
+        uWideAlphaHandle = GLES20.glGetUniformLocation(programId, "uWideAlpha")
+        uEdgeFeatherHandle = GLES20.glGetUniformLocation(programId, "uEdgeFeather")
+
+        surfaceWide?.release()
+        surfaceUltra?.release()
+        stWide?.setOnFrameAvailableListener(null)
+        stWide?.release()
+        stUltra?.setOnFrameAvailableListener(null)
+        stUltra?.release()
+
+        hasPendingWideFrame.set(false)
+        hasPendingUltraFrame.set(false)
+        hasReceivedWideFrame = false
+        hasReceivedUltraFrame = false
+        lastFrameTimeNs = 0L
+        lensSwitchInitialized = false
+        lensSwitchProgress = 1.0f
+        resetIspZoomHistory()
+
+        texWide = createExternalOesTexture()
+        texUltra = createExternalOesTexture()
+
+        val size = currentStreamSize
+        val wideTexture = SurfaceTexture(texWide).apply {
+            setDefaultBufferSize(size.width, size.height)
+            setOnFrameAvailableListener {
+                hasPendingWideFrame.set(true)
+                if (!displayedIsUltra || isCrossFading || isAnimating ||
+                    lensSwitchProgress < 1.0f || isCalibrationMode || !hasReceivedWideFrame
+                ) {
+                    requestRenderSafely()
+                }
+            }
+        }
+        stWide = wideTexture
+
+        val ultraTexture = SurfaceTexture(texUltra).apply {
+            setDefaultBufferSize(size.width, size.height)
+            setOnFrameAvailableListener {
+                hasPendingUltraFrame.set(true)
+                if (displayedIsUltra || isCrossFading || isAnimating ||
+                    lensSwitchProgress < 1.0f || isCalibrationMode || !hasReceivedUltraFrame
+                ) {
+                    requestRenderSafely()
+                }
+            }
+        }
+        stUltra = ultraTexture
+
+        val sWide = Surface(wideTexture)
+        val sUltra = Surface(ultraTexture)
+        surfaceWide = sWide
+        surfaceUltra = sUltra
+
+        glSurfaceView.post {
+            onSurfacesReady(sWide, sUltra)
+        }
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewWidth = width
+        viewHeight = height
+        GLES20.glViewport(0, 0, width, height)
+        updateAspectMatrices()
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        // Always drain BOTH dual-stream SurfaceTextures on every frame so neither BufferQueue stalls
+        var wideUpdated = false
+        if (hasPendingWideFrame.getAndSet(false)) {
+            try {
+                stWide?.updateTexImage()
+                stWide?.getTransformMatrix(stMatrixWide)
+                val ts = stWide?.timestamp ?: 0L
+                currentWideFrameIspZoom = resolveFrameIspZoom(
+                    Camera2Controller.Lens.WIDE,
+                    ts,
+                    currentWideFrameIspZoom
+                )
+                hasReceivedWideFrame = true
+                wideUpdated = true
+            } catch (e: Exception) {
+                Log.w(TAG, "stWide updateTexImage failed", e)
+            }
+        }
+
+        var ultraUpdated = false
+        if (hasPendingUltraFrame.getAndSet(false)) {
+            try {
+                stUltra?.updateTexImage()
+                stUltra?.getTransformMatrix(stMatrixUltra)
+                val ts = stUltra?.timestamp ?: 0L
+                currentUltraFrameIspZoom = resolveFrameIspZoom(
+                    Camera2Controller.Lens.ULTRAWIDE,
+                    ts,
+                    currentUltraFrameIspZoom
+                )
+                hasReceivedUltraFrame = true
+                ultraUpdated = true
+            } catch (e: Exception) {
+                Log.w(TAG, "stUltra updateTexImage failed", e)
+            }
+        }
+
+        val nowNs = System.nanoTime()
+        val zoomUpdate = stepLogZoomAnimation(nowNs)
+        var zoom = zoomUpdate.zoom
+
+        // Lock resting zoom within 0.005f of 1.0x or 0.6x cleanly when animation is finished
+        if (!zoomUpdate.stillMoving) {
+            if (abs(zoom - 1.0f) <= 0.005f) {
+                zoom = 1.0f
+                synchronized(zoomLock) {
+                    renderedLogZoom = 0.0f
+                    targetLogZoom = 0.0f
+                }
+            } else if (abs(zoom - MIN_ZOOM) <= 0.005f) {
+                zoom = MIN_ZOOM
+                synchronized(zoomLock) {
+                    renderedLogZoom = LOG_MIN_ZOOM
+                    targetLogZoom = LOG_MIN_ZOOM
+                }
+            }
+        }
+        renderedZoom = zoom
+        displayedIsUltra = zoom < 1.0f
+
+        // Smooth VCM focus diopter in time-domain so mid-range focus steps never jitter parallax
+        if (hasDiopterTarget) {
+            if (!hasSmoothedDiopter) {
+                hasSmoothedDiopter = true
+                smoothedDiopter = targetDiopter
+            } else {
+                val diopterAlpha = 1.0f - exp(-zoomUpdate.dtSec / DIOPTER_EMA_TAU_SEC)
+                val diffDiopter = targetDiopter - smoothedDiopter
+                if (abs(diffDiopter) < DIOPTER_DEADBAND) {
+                    smoothedDiopter = targetDiopter
+                } else {
+                    smoothedDiopter += diffDiopter * diopterAlpha
+                    if (zoom <= 1.05f || isCrossFading || isCalibrationMode) {
+                        requestRenderSafely()
+                    }
+                }
+            }
+            focusDiopters = smoothedDiopter
+        }
+
+        val wideScale: Float
+        val wideOffsetX: Float
+        val wideOffsetY: Float
+        val ultraScale: Float
+        val ultraOffsetX: Float
+        val ultraOffsetY: Float
+        val ultraMix: Float
+        val activeAspectMatrix: FloatArray
+
+        if (isCalibrationMode) {
+            isCrossFading = false
+            fadeAlpha = 0.0f
+            lensSwitchInitialized = false
+            lensSwitchProgress = 1.0f
+            useScalingTransition = false
+            wideScale = (1.0f / currentWideFrameIspZoom.coerceAtLeast(1.0f)).coerceAtLeast(0.5f)
+            wideOffsetX = 0.0f
+            wideOffsetY = 0.0f
+
+            // Kalibrasi statis: nilai tab aktif dipakai tetap (tidak berubah karena fokus).
+            // Cek Parallax: koreksi mengikuti tFocus di dalam himpunan [farDiopter, effectiveNear].
+            val active = resolveActiveParallax(calibration, focusDiopters)
+            val desiredCalibOffsetX = if (isParallaxCheckMode) active.offsetX else calibLiveOffsetX
+            val desiredCalibOffsetY = if (isParallaxCheckMode) active.offsetY else calibLiveOffsetY
+            val desiredCalibScale = if (isParallaxCheckMode) active.scaleRatio else calibLiveScale
+            val desiredCalibUltra = desiredCalibScale.coerceAtLeast(1.0f)
+            val maxSafeShift = (desiredCalibUltra - 1.0f).coerceAtLeast(0f)
+            ultraOffsetX = desiredCalibOffsetX.coerceIn(-maxSafeShift, maxSafeShift)
+            ultraOffsetY = desiredCalibOffsetY.coerceIn(-maxSafeShift, maxSafeShift)
+            ultraScale = (desiredCalibUltra / currentUltraFrameIspZoom.coerceAtLeast(1.0f))
+                .coerceAtLeast(1.0f)
+            ultraMix = when {
+                hasReceivedWideFrame && hasReceivedUltraFrame -> 0.5f
+                hasReceivedUltraFrame -> 1.0f
+                else -> 0.0f
+            }
+            activeAspectMatrix = wideAspectMatrix
+        } else if (isPhotoMode) {
+            // ============================================================
+            // MODE FOTO: crossfade + scaling aktif di KEDUA arah (in/out)
+            // ============================================================
+            val isWideActive = zoom >= 1.0f
+
+            // Pre-trigger scaling+crossfade hanya untuk lompatan preset yang
+            // benar-benar jauh (> 0.65 log-distance). Perpindahan mepet atau
+            // geseran pelan memulai crossfade tepat di batas 1.0x agar scaling
+            // Wide tidak membeku di bawah 1.0x.
+            val farPresetJump = isPresetJump &&
+                lastJumpLogDistance > PHOTO_FAR_JUMP_LOG_THRESHOLD
+            val zoomingInToWide = farPresetJump &&
+                !lastIsWideActive &&
+                zoomUpdate.targetZoom >= 0.999f &&
+                zoom >= LENS_SWITCH_IN_LEAD_ZOOM
+            val desiredWideActive = isWideActive || zoomingInToWide
+
+            if (!hasReceivedWideFrame || !hasReceivedUltraFrame) {
+                lensSwitchInitialized = true
+                lastIsWideActive = isWideActive
+                lensSwitchProgress = 1.0f
+                switchingToWide = isWideActive
+                useScalingTransition = false
+                fadeMix = if (isWideActive) 0.0f else 1.0f
+                isCrossFading = false
+                fadeAlpha = 0.0f
+            } else {
+                if (!lensSwitchInitialized) {
+                    lensSwitchInitialized = true
+                    lastIsWideActive = isWideActive
+                    lensSwitchProgress = 1.0f
+                    switchingToWide = isWideActive
+                    useScalingTransition = false
+                    fadeAlpha = 0.0f
+                } else if (desiredWideActive != lastIsWideActive) {
+                    // Trigger atau reverse crossfade – aktif untuk ZOOM-IN dan ZOOM-OUT.
+                    lensSwitchProgress = if (lensSwitchProgress < 1.0f) {
+                        (1.0f - lensSwitchProgress).coerceIn(0.0f, 1.0f)
+                    } else {
+                        0.0f
+                    }
+                    switchingToWide = desiredWideActive
+                    lastIsWideActive = desiredWideActive
+                    useScalingTransition = true
+                    if (glSurfaceView.renderMode != GLSurfaceView.RENDERMODE_CONTINUOUSLY) {
+                        glSurfaceView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                    }
+                }
+
+                if (lensSwitchProgress < 1.0f) {
+                    lensSwitchProgress = (lensSwitchProgress + zoomUpdate.dtSec / LENS_SWITCH_FADE_SEC)
+                        .coerceAtMost(1.0f)
+
+                    // Jangan selesaikan crossfade zoom-in selagi renderedZoom
+                    // masih < 1.0x. Tahan di 0.999 agar Wide terus ikut
+                    // mengecil/membesar bersama zoom, bukan membeku di 1.0.
+                    if (switchingToWide && zoom < 1.0f) {
+                        lensSwitchProgress = lensSwitchProgress.coerceAtMost(0.999f)
+                    }
+
+                    val sFade = lensSwitchProgress * lensSwitchProgress *
+                        (3.0f - 2.0f * lensSwitchProgress)
+                    val wideAlpha = if (switchingToWide) sFade else (1.0f - sFade)
+                    fadeMix = (1.0f - wideAlpha).coerceIn(0.0f, 1.0f)
+                    isCrossFading = lensSwitchProgress < 1.0f
+                    fadeAlpha = if (isCrossFading) 1.0f else 0.0f
+                } else {
+                    fadeMix = if (lastIsWideActive) 0.0f else 1.0f
+                    isCrossFading = false
+                    fadeAlpha = 0.0f
+                    useScalingTransition = false
+                }
+            }
+
+            ultraMix = fadeMix
+            val scaleWideDuringCrossfade = fadeAlpha > 0.5f && useScalingTransition
+            val desiredWideTotalScale: Float
+            val desiredUltraTotalScale: Float
+
+            // Skala/offset Ultra aktif saat zoom < 1.0 atau saat crossfade.
+            if (zoom < 1.0f || ultraMix > 0.001f || scaleWideDuringCrossfade) {
+                val active = resolveActiveParallax(calibration, focusDiopters)
+                val activeOffsetX = active.offsetX
+                val activeOffsetY = active.offsetY
+                val activeScaleRatio = active.scaleRatio
+
+                // 0.60x = sensor ultrawide utuh; 1.00x = menyatu dengan Wide.
+                val uZoom = ((zoom - MIN_ZOOM) / (1.0f - MIN_ZOOM)).coerceIn(0f, 1f)
+                val ultraGlobal = if (zoom > 1.0f) zoom else 1.0f
+                desiredUltraTotalScale = ultraGlobal *
+                    (1.0f + (activeScaleRatio - 1.0f) * uZoom)
+
+                val maxSafeShift = (desiredUltraTotalScale - 1.0f).coerceAtLeast(0f)
+                ultraOffsetX = (activeOffsetX * uZoom).coerceIn(-maxSafeShift, maxSafeShift)
+                ultraOffsetY = (activeOffsetY * uZoom).coerceIn(-maxSafeShift, maxSafeShift)
+
+                // Wide mengikuti renderedZoom penuh selama crossfade (bisa < 1.0
+                // sehingga terlihat mengecil/membesar di atas texUltra).
+                desiredWideTotalScale = if (scaleWideDuringCrossfade) {
+                    zoom
+                } else {
+                    zoom.coerceAtLeast(1.0f)
+                }
+
+                if (scaleWideDuringCrossfade && zoom < 1.05f) {
+                    wideOffsetX = ultraOffsetX - (activeOffsetX * zoom)
+                    wideOffsetY = ultraOffsetY - (activeOffsetY * zoom)
+                } else {
+                    wideOffsetX = 0.0f
+                    wideOffsetY = 0.0f
+                }
+            } else {
+                desiredWideTotalScale = zoom
+                wideOffsetX = 0.0f
+                wideOffsetY = 0.0f
+                desiredUltraTotalScale = 1.0f
+                ultraOffsetX = 0.0f
+                ultraOffsetY = 0.0f
+            }
+
+            val wideIsp = currentWideFrameIspZoom.coerceAtLeast(1.0f)
+            val ultraIsp = currentUltraFrameIspZoom.coerceAtLeast(1.0f)
+            wideScale = if (scaleWideDuringCrossfade) {
+                // Tanpa floor: Wide boleh < 1.0 selama crossfade agar scaling terlihat.
+                desiredWideTotalScale / wideIsp
+            } else {
+                (desiredWideTotalScale / wideIsp).coerceAtLeast(1.0f)
+            }
+            ultraScale = (desiredUltraTotalScale / ultraIsp).coerceAtLeast(1.0f)
+            activeAspectMatrix = if (ultraMix >= 0.99f) ultraAspectMatrix else wideAspectMatrix
+        } else {
+            // ============================================================
+            // MODE VIDEO: Unified S-curve log-zoom animation (same as Photo),
+            // but lens crossing at 1.0x is a hard-cut (no crossfade, no PiP scaling).
+            // ============================================================
+            val isWideActive = zoom >= 1.0f
+            // Force all lens-transition state to "completed" every frame so
+            // there is never a crossfade or wide-frame scaling overlay in Video.
+            lensSwitchInitialized = true
+            lastIsWideActive = isWideActive
+            lensSwitchProgress = 1.0f
+            switchingToWide = isWideActive
+            useScalingTransition = false
+            fadeAlpha = 0.0f
+            isCrossFading = false
+            fadeMix = if (isWideActive) 0.0f else 1.0f
+            ultraMix = fadeMix
+
+            val wideIsp = currentWideFrameIspZoom.coerceAtLeast(1.0f)
+            val ultraIsp = currentUltraFrameIspZoom.coerceAtLeast(1.0f)
+            if (isWideActive) {
+                // Wide lens active (zoom >= 1.0f): render ONLY texWide
+                // at exact renderedZoom scale. Never shrink wide below 1.0f.
+                wideScale = (zoom / wideIsp).coerceAtLeast(1.0f)
+                wideOffsetX = 0.0f
+                wideOffsetY = 0.0f
+                ultraScale = 1.0f
+                ultraOffsetX = 0.0f
+                ultraOffsetY = 0.0f
+            } else {
+                // Ultra lens active (zoom < 1.0f): render ONLY texUltra
+                // with normalized progression across [0.60, 1.00) so 0.60x = native FOV.
+                val active = resolveActiveParallax(calibration, focusDiopters)
+                // Normalized progression across ultrawide zoom range [0.60, 1.00)
+                val uProgress = ((zoom - MIN_ZOOM) / (1.0f - MIN_ZOOM)).coerceIn(0f, 1f)
+                // At 0.60x: uProgress=0 -> ultraScale=1.0f (native), offsets=0f
+                // At 1.00x: uProgress=1 -> full calibrated parallax params
+                val ultraScaleRatio = 1.0f + (active.scaleRatio - 1.0f) * uProgress
+                val desiredUltraTotalScale = ultraScaleRatio.coerceAtLeast(1.0f)
+                val maxSafeShift = (desiredUltraTotalScale - 1.0f).coerceAtLeast(0f)
+                wideScale = 1.0f
+                wideOffsetX = 0.0f
+                wideOffsetY = 0.0f
+                ultraScale = (desiredUltraTotalScale / ultraIsp).coerceAtLeast(1.0f)
+                ultraOffsetX = (active.offsetX * uProgress).coerceIn(-maxSafeShift, maxSafeShift)
+                ultraOffsetY = (active.offsetY * uProgress).coerceIn(-maxSafeShift, maxSafeShift)
+            }
+            activeAspectMatrix = if (isWideActive) wideAspectMatrix else ultraAspectMatrix
+        }
+
+        // Notify UI at most every 50ms while moving, and trigger settled callbacks only when BOTH zoom & lens fade finish
+        val zoomChanged = abs(zoom - lastReportedZoom) >= 0.0005f
+        val crossedBoundary = (lastReportedZoom < 1.0f) != (zoom < 1.0f) ||
+            (lastReportedZoom < 0.85f) != (zoom < 0.85f)
+        val stillTransitioning = zoomUpdate.stillMoving || (!isCalibrationMode && lensSwitchProgress < 1.0f)
+        if (stillTransitioning) {
+            notifiedSettledZoom = false
+        }
+        val settledNow = !stillTransitioning && !notifiedSettledZoom
+        if (crossedBoundary ||
+            (zoomChanged && (nowNs - lastReportedZoomNs >= UI_ZOOM_NOTIFY_INTERVAL_NS)) ||
+            settledNow
+        ) {
+            lastReportedZoomNs = nowNs
+            lastReportedZoom = zoom
+            if (settledNow) {
+                notifiedSettledZoom = true
+            }
+            glSurfaceView.post {
+                onRenderedZoomChanged(zoom)
+                if (settledNow) {
+                    onZoomSettled?.invoke(zoom)
+                }
+            }
+        }
+
+        val previewReady = when {
+            isCalibrationMode -> hasReceivedWideFrame || hasReceivedUltraFrame
+            ultraMix >= 0.99f -> hasReceivedUltraFrame
+            ultraMix <= 0.01f -> hasReceivedWideFrame
+            else -> hasReceivedWideFrame && hasReceivedUltraFrame
+        }
+        if (!previewReady) {
+            GLES20.glViewport(0, 0, viewWidth, viewHeight)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            if (isAnimating || lensSwitchProgress < 1.0f) {
+                requestRenderSafely()
+            }
+            return
+        }
+
+        val photoCallback = pendingPhotoCapture
+        if (photoCallback != null) {
+            pendingPhotoCapture = null
+            val capW = minOf(currentStreamSize.width, currentStreamSize.height).coerceAtLeast(1)
+            val capH = maxOf(currentStreamSize.width, currentStreamSize.height).coerceAtLeast(1)
+            captureOffscreenFrame(
+                width = capW,
+                height = capH,
+                wideScale = wideScale,
+                wideOffsetX = wideOffsetX,
+                wideOffsetY = wideOffsetY,
+                ultraScale = ultraScale,
+                ultraOffsetX = ultraOffsetX,
+                ultraOffsetY = ultraOffsetY,
+                ultraMix = ultraMix,
+                callback = photoCallback
+            )
+        }
+
+        // Encode BEFORE preview draw so Adreno GMEM renders encoder first, then leaves preview bound for eglSwapBuffers
+        val activeSourceUpdated = if (zoom < 1.0f) ultraUpdated else wideUpdated
+        if (isRecording && !isCalibrationMode && (activeSourceUpdated || zoomUpdate.stillMoving)) {
+            val stepNs = recordConstantStepNs
+            val shouldEncode = if (lastEncodedRealNs == 0L) {
+                nextEncodeTargetNs = nowNs + stepNs
+                true
+            } else if (targetFps <= 24) {
+                val toleranceNs = 9_000_000L
+                val minGuardNs = 31_000_000L
+                if (nowNs >= nextEncodeTargetNs - toleranceNs && (nowNs - lastEncodedRealNs) >= minGuardNs) {
+                    nextEncodeTargetNs = maxOf(nextEncodeTargetNs + stepNs, nowNs - toleranceNs)
+                    true
+                } else {
+                    false
+                }
+            } else {
+                (nowNs - lastEncodedRealNs) >= recordMinIntervalNs
+            }
+
+            if (shouldEncode) {
+                lastEncodedRealNs = nowNs
+                drawToEncoderSurface(
+                    nowNs = nowNs,
+                    wideScale = wideScale,
+                    wideOffsetX = wideOffsetX,
+                    wideOffsetY = wideOffsetY,
+                    ultraScale = ultraScale,
+                    ultraOffsetX = ultraOffsetX,
+                    ultraOffsetY = ultraOffsetY,
+                    ultraMix = ultraMix
+                )
+            }
+        }
+
+        GLES20.glViewport(0, 0, viewWidth, viewHeight)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        drawUnifiedQuad(
+            mvpMatrix = activeAspectMatrix,
+            wideScale = wideScale,
+            wideOffsetX = wideOffsetX,
+            wideOffsetY = wideOffsetY,
+            ultraScale = ultraScale,
+            ultraOffsetX = ultraOffsetX,
+            ultraOffsetY = ultraOffsetY,
+            ultraMix = ultraMix
+        )
+
+        if ((isAnimating || lensSwitchProgress < 1.0f) &&
+            glSurfaceView.renderMode == GLSurfaceView.RENDERMODE_WHEN_DIRTY
+        ) {
+            requestRenderSafely()
+        }
+    }
+
+    private data class ZoomStepResult(
+        val zoom: Float,
+        val logZoom: Float,
+        val targetZoom: Float,
+        val stillMoving: Boolean,
+        val dtSec: Float
+    )
+
+    private fun stepLogZoomAnimation(nowNs: Long): ZoomStepResult {
+        synchronized(zoomLock) {
+            val dt = if (lastFrameTimeNs == 0L) {
+                0.016f
+            } else {
+                ((nowNs - lastFrameTimeNs) / 1_000_000_000f).coerceIn(0.002f, 0.050f)
+            }
+            lastFrameTimeNs = nowNs
+
+            val targetZoom = exp(targetLogZoom)
+            if (!isAnimating) {
+                return ZoomStepResult(exp(renderedLogZoom), renderedLogZoom, targetZoom, false, dt)
+            }
+            animElapsed += dt
+            if (animDuration <= 0.0f || animElapsed >= animDuration) {
+                renderedLogZoom = targetLogZoom
+                animElapsed = animDuration
+                isAnimating = false
+                return ZoomStepResult(exp(renderedLogZoom), renderedLogZoom, targetZoom, false, dt)
+            }
+            val t = (animElapsed / animDuration).coerceIn(0.0f, 1.0f)
+            val s = t * t * (3.0f - 2.0f * t)
+            renderedLogZoom = startLogZoom + (targetLogZoom - startLogZoom) * s
+            return ZoomStepResult(exp(renderedLogZoom), renderedLogZoom, targetZoom, true, dt)
+        }
+    }
+
+    private fun drawToEncoderSurface(
+        nowNs: Long,
+        wideScale: Float,
+        wideOffsetX: Float,
+        wideOffsetY: Float,
+        ultraScale: Float,
+        ultraOffsetX: Float,
+        ultraOffsetY: Float,
+        ultraMix: Float
+    ) {
+        val inputSurface = encoderInputSurface ?: return
+        if (!inputSurface.isValid) return
+
+        val display: EGLDisplay = EGL14.eglGetCurrentDisplay()
+        val context: EGLContext = EGL14.eglGetCurrentContext()
+        val prevDrawSurface: EGLSurface = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val prevReadSurface: EGLSurface = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+
+        if (display == EGL14.EGL_NO_DISPLAY || context == EGL14.EGL_NO_CONTEXT) {
+            return
+        }
+
+        if (encoderEglSurface == EGL14.EGL_NO_SURFACE) {
+            val cfg = eglConfig ?: resolveRecordableEglConfig() ?: return
+            eglConfig = cfg
+            val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
+            encoderEglSurface = EGL14.eglCreateWindowSurface(
+                display,
+                cfg,
+                inputSurface,
+                surfaceAttribs,
+                0
+            )
+            if (encoderEglSurface == EGL14.EGL_NO_SURFACE) {
+                Log.e(TAG, "Failed to create encoder EGLSurface: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                return
+            }
+        }
+
+        if (!EGL14.eglMakeCurrent(display, encoderEglSurface, encoderEglSurface, context)) {
+            Log.e(TAG, "eglMakeCurrent(encoderEglSurface) failed")
+            return
+        }
+
+        try {
+            System.arraycopy(encoderRotateMatrix, 0, finalEncoderMvpMatrix, 0, 16)
+            GLES20.glViewport(0, 0, encoderVideoWidth, encoderVideoHeight)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+            // Unified rendering path - EIS is now handled inside drawUnifiedQuad
+            drawUnifiedQuad(
+                mvpMatrix = finalEncoderMvpMatrix,
+                wideScale = wideScale,
+                wideOffsetX = wideOffsetX,
+                wideOffsetY = wideOffsetY,
+                ultraScale = ultraScale,
+                ultraOffsetX = ultraOffsetX,
+                ultraOffsetY = ultraOffsetY,
+                ultraMix = ultraMix
+            )
+
+            // Smooth monotonic PTS pacing gently steered toward wall clock to prevent 100ms drift snaps
+            val stepNs = recordConstantStepNs
+            val wallPtsNs = (nowNs - recordingStartTimeNs).coerceAtLeast(0L)
+            val ptsNs = if (lastVideoPtsNs < 0L) {
+                wallPtsNs
+            } else {
+                val steppedPtsNs = lastVideoPtsNs + stepNs
+                val driftNs = wallPtsNs - steppedPtsNs
+                if (abs(driftNs) > RECORD_MAX_DRIFT_NS) {
+                    maxOf(wallPtsNs, lastVideoPtsNs + 16_666_667L)
+                } else {
+                    val correctionNs = (driftNs / 4L).coerceIn(-4_000_000L, 4_000_000L)
+                    maxOf(lastVideoPtsNs + 16_666_667L, steppedPtsNs + correctionNs)
+                }
+            }
+            lastVideoPtsNs = ptsNs
+
+            EGLExt.eglPresentationTimeANDROID(display, encoderEglSurface, ptsNs)
+            EGL14.eglSwapBuffers(display, encoderEglSurface)
+        } finally {
+            EGL14.eglMakeCurrent(display, prevDrawSurface, prevReadSurface, context)
+            GLES20.glViewport(0, 0, viewWidth, viewHeight)
+        }
+    }
+
+    private fun captureOffscreenFrame(
+        width: Int,
+        height: Int,
+        wideScale: Float,
+        wideOffsetX: Float,
+        wideOffsetY: Float,
+        ultraScale: Float,
+        ultraOffsetX: Float,
+        ultraOffsetY: Float,
+        ultraMix: Float,
+        callback: (ByteBuffer, Int, Int) -> Unit
+    ) {
+        val fboIds = IntArray(1)
+        val texIds = IntArray(1)
+        GLES20.glGenFramebuffers(1, fboIds, 0)
+        GLES20.glGenTextures(1, texIds, 0)
+        val fbo = fboIds[0]
+        val tex = texIds[0]
+
+        try {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                GLES20.GL_RGBA,
+                width,
+                height,
+                0,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                null
+            )
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+            GLES20.glFramebufferTexture2D(
+                GLES20.GL_FRAMEBUFFER,
+                GLES20.GL_COLOR_ATTACHMENT0,
+                GLES20.GL_TEXTURE_2D,
+                tex,
+                0
+            )
+
+            // Vertical flip so glReadPixels (bottom-up) yields top-down RGBA rows for Android Bitmap
+            Matrix.setIdentityM(captureMvpMatrix, 0)
+            Matrix.scaleM(captureMvpMatrix, 0, 1.0f, -1.0f, 1.0f)
+
+            GLES20.glViewport(0, 0, width, height)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            drawUnifiedQuad(
+                mvpMatrix = captureMvpMatrix,
+                wideScale = wideScale,
+                wideOffsetX = wideOffsetX,
+                wideOffsetY = wideOffsetY,
+                ultraScale = ultraScale,
+                ultraOffsetX = ultraOffsetX,
+                ultraOffsetY = ultraOffsetY,
+                ultraMix = ultraMix
+            )
+            GLES20.glFinish()
+
+            val buffer = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
+            buffer.position(0)
+            GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
+            buffer.rewind()
+            callback(buffer, width, height)
+        } finally {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, viewWidth, viewHeight)
+            GLES20.glDeleteTextures(1, texIds, 0)
+            GLES20.glDeleteFramebuffers(1, fboIds, 0)
+        }
+    }
+
+    private fun destroyEncoderEglSurface() {
+        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            val display = EGL14.eglGetCurrentDisplay()
+            if (display != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglDestroySurface(display, encoderEglSurface)
+            }
+            encoderEglSurface = EGL14.EGL_NO_SURFACE
+        }
+    }
+
+    private fun drawUnifiedQuad(
+        mvpMatrix: FloatArray,
+        wideScale: Float,
+        wideOffsetX: Float,
+        wideOffsetY: Float,
+        ultraScale: Float,
+        ultraOffsetX: Float,
+        ultraOffsetY: Float,
+        ultraMix: Float
+    ) {
+        GLES20.glUseProgram(programId)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texWide)
+        GLES20.glUniform1i(uWideTexHandle, 0)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texUltra)
+        GLES20.glUniform1i(uUltraTexHandle, 1)
+
+        vertexBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(aPositionHandle)
+        GLES20.glVertexAttribPointer(aPositionHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+        texCoordBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(aTexCoordHandle)
+        GLES20.glVertexAttribPointer(aTexCoordHandle, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+
+        GLES20.glUniformMatrix4fv(uWideTexMatrixHandle, 1, false, stMatrixWide, 0)
+        GLES20.glUniformMatrix4fv(uUltraTexMatrixHandle, 1, false, stMatrixUltra, 0)
+
+        val wideAlpha = (1.0f - ultraMix).coerceIn(0.0f, 1.0f)
+
+        // Apply EIS transform to MVP matrix if enabled
+                }
+
+                // Apply EIS transform to MVP matrix if enabled
+                if (isEisEnabled && !isCalibrationMode && !isPhotoMode) {
+                    // Get interpolated gyro correction for this frame timestamp
+                    val corr = FloatArray(3)
+                    correctionAt(frameTsNs + gyroOffsetNs, corr)
+                    
+                    val c0 = corr[0]  // pitch correction
+                    val c1 = corr[1]  // yaw correction
+                    val c2 = corr[2]  // roll correction
+                    
+                    // Lens-aware focal projection gains
+                    val lensFocalScale = if (committedIsWide) 1.0f else 0.56f
+                    val isPortrait = viewHeight >= viewWidth
+                    
+                    val (gx, gy, maxTx, maxTy) = if (viewHeight >= viewWidth) {  // 9:16 portrait
+                        val gx = 2.61f * (if (committedIsWide) 1.0f else 0.56f)
+                        val gy = 1.96f * (if (committedIsWide) 1.0f else 0.56f)
+                        Triple(gx, gy, 0.131f, 0.175f)
+                    } else {  // 16:9 landscape
+                        val gx = 1.96f * (if (committedIsWide) 1.0f else 0.56f)
+                        val gy = 2.61f * (if (committedIsWide) 1.0f else 0.56f)
+                        Triple(gx, gy, 0.175f, 0.131f)
+                    }
+                    
+                    // Soft-knee safety-clamped translations using tan
+                    val rawTx = -gy * kotlin.math.tan(corr[1])
+                    val rawTy = gx * kotlin.math.tan(corr[0])
+                    val tx = maxTx * kotlin.math.tanh(rawTx / maxTx)
+                    val ty = maxTy * kotlin.math.tanh(rawTy / maxTy)
+                    
+                    val rollDeg = Math.toDegrees(corr[2].toDouble()).toFloat().coerceIn(-3.0f, 3.0f)
+                    
+                    val eisMatrix = FloatArray(16)
+                    Matrix.setIdentityM(eisMatrix, 0)
+                    
+                    // T * R * S order: translate -> aspect-safe rotate -> scale
+                    Matrix.translateM(eisMatrix, 0, tx, ty, 0f)
+                    val aspect = viewWidth.toFloat() / viewHeight.coerceAtLeast(1).toFloat()
+                    Matrix.scaleM(eisMatrix, 0, 1.0f / aspect, 1.0f, 1.0f)
+                    Matrix.rotateM(eisMatrix, 0, rollDeg, 0f, 0f, 1f)
+                    Matrix.scaleM(eisMatrix, 0, aspect, 1.0f, 1.0f)
+                    Matrix.scaleM(eisMatrix, 0, EIS_CROP_SCALE, EIS_CROP_SCALE, 1.0f)
+                    
+                    GLES20.glUniformMatrix4fv(uEisMatrixHandle, 1, false, eisMatrix, 0)
+                } else {
+                    GLES20.glUniformMatrix4fv(uEisMatrixHandle, 1, false, FloatArray(16).apply { Matrix.setIdentityM(this, 0) }, 0)
+                }        
+        // Pass 1: Render full-screen texUltra base layer when visible
+        if (ultraMix > 0.001f) {
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glUniform1i(uRenderModeHandle, 0)
+            GLES20.glUniformMatrix4fv(uMvpMatrixHandle, 1, false, mvpMatrix, 0)
+            GLES20.glUniform1f(uUltraScaleHandle, ultraScale)
+            GLES20.glUniform2f(uUltraOffsetHandle, ultraOffsetX, ultraOffsetY)
+            GLES20.glUniform1f(uWideAlphaHandle, 1.0f)
+            GLES20.glUniform1f(uEdgeFeatherHandle, 0.0f)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        }
+
+        // Pass 2: Render proportional matrix-scaled texWide on top with intact [0.0, 1.0] UVs
+        if (wideAlpha > 0.001f) {
+            if (ultraMix > 0.001f) {
+                GLES20.glEnable(GLES20.GL_BLEND)
+                GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            } else {
+                GLES20.glDisable(GLES20.GL_BLEND)
+            }
+
+            if (abs(wideOffsetX) > 1e-5f || abs(wideOffsetY) > 1e-5f) {
+                Matrix.setIdentityM(wideOffsetMatrix, 0)
+                Matrix.translateM(wideOffsetMatrix, 0, wideOffsetX / wideScale, wideOffsetY / wideScale, 0.0f)
+                Matrix.multiplyMM(wideOffsetBaseMvp, 0, mvpMatrix, 0, wideOffsetMatrix, 0)
+            } else {
+                System.arraycopy(mvpMatrix, 0, wideOffsetBaseMvp, 0, 16)
+            }
+            Matrix.setIdentityM(zoomMatrix, 0)
+            Matrix.scaleM(zoomMatrix, 0, wideScale, wideScale, 1.0f)
+            Matrix.multiplyMM(finalMvpWide, 0, zoomMatrix, 0, wideOffsetBaseMvp, 0)
+
+            GLES20.glUniform1i(uRenderModeHandle, 1)
+            GLES20.glUniformMatrix4fv(uMvpMatrixHandle, 1, false, finalMvpWide, 0)
+            GLES20.glUniform1f(uWideAlphaHandle, wideAlpha)
+            GLES20.glUniform1f(
+                uEdgeFeatherHandle,
+                if (wideScale < 0.999f && !isCalibrationMode) 1.0f else 0.0f
+            )
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisable(GLES20.GL_BLEND)
+        }
+
+        GLES20.glDisableVertexAttribArray(aPositionHandle)
+        GLES20.glDisableVertexAttribArray(aTexCoordHandle)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+    }
+
+    private fun updateAspectMatrices() {
+        computeAspectMatrix(wideSensorOrientation, wideAspectMatrix)
+        computeAspectMatrix(ultraSensorOrientation, ultraAspectMatrix)
+    }
+
+    private fun computeAspectMatrix(sensorOrientation: Int, outMatrix: FloatArray) {
+        Matrix.setIdentityM(outMatrix, 0)
+        if (viewWidth <= 0 || viewHeight <= 0) return
+
+        val isSwapped = sensorOrientation == 90 || sensorOrientation == 270
+        val contentWidth = if (isSwapped) currentStreamSize.height else currentStreamSize.width
+        val contentHeight = if (isSwapped) currentStreamSize.width else currentStreamSize.height
+        if (contentWidth <= 0 || contentHeight <= 0) return
+
+        val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+        val contentAspect = contentWidth.toFloat() / contentHeight.toFloat()
+
+        val scaleX: Float
+        val scaleY: Float
+        if (viewAspect < contentAspect) {
+            scaleX = contentAspect / viewAspect
+            scaleY = 1.0f
+        } else {
+            scaleX = 1.0f
+            scaleY = viewAspect / contentAspect
+        }
+        Matrix.scaleM(outMatrix, 0, scaleX, scaleY, 1.0f)
+    }
+
+    private fun resolveRecordableEglConfig(): EGLConfig? {
+        val display = EGL14.eglGetCurrentDisplay()
+        if (display == EGL14.EGL_NO_DISPLAY) return null
+
+        val attribList = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_DEPTH_SIZE, 0,
+            EGL14.EGL_STENCIL_SIZE, 0,
+            EGL14.EGL_SAMPLE_BUFFERS, 0,
+            EGL14.EGL_SAMPLES, 0,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL_RECORDABLE_ANDROID, 1,
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        if (!EGL14.eglChooseConfig(display, attribList, 0, configs, 0, configs.size, numConfigs, 0) ||
+            numConfigs[0] <= 0
+        ) {
+            return null
+        }
+        return configs[0]
+    }
+
+    class RecordableEglConfigChooser : GLSurfaceView.EGLConfigChooser {
+        override fun chooseConfig(egl: EGL10, display: KhronosEglDisplay): KhronosEglConfig {
+            val attribs = intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_DEPTH_SIZE, 0,
+                EGL10.EGL_STENCIL_SIZE, 0,
+                EGL10.EGL_SAMPLE_BUFFERS, 0,
+                EGL10.EGL_SAMPLES, 0,
+                EGL10.EGL_RENDERABLE_TYPE, 4, // EGL_OPENGL_ES2_BIT
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL10.EGL_NONE
+            )
+            val configs = arrayOfNulls<KhronosEglConfig>(1)
+            val numConfig = IntArray(1)
+            if (egl.eglChooseConfig(display, attribs, configs, 1, numConfig) && numConfig[0] > 0) {
+                return configs[0]!!
+            }
+
+            val fallbackAttribs = intArrayOf(
+                EGL10.EGL_RED_SIZE, 8,
+                EGL10.EGL_GREEN_SIZE, 8,
+                EGL10.EGL_BLUE_SIZE, 8,
+                EGL10.EGL_ALPHA_SIZE, 8,
+                EGL10.EGL_DEPTH_SIZE, 0,
+                EGL10.EGL_STENCIL_SIZE, 0,
+                EGL10.EGL_SAMPLE_BUFFERS, 0,
+                EGL10.EGL_SAMPLES, 0,
+                EGL10.EGL_RENDERABLE_TYPE, 4,
+                EGL10.EGL_NONE
+            )
+            require(egl.eglChooseConfig(display, fallbackAttribs, configs, 1, numConfig) && numConfig[0] > 0) {
+                "No suitable ES2 EGLConfig found"
+            }
+            return configs[0]!!
+        }
+    }
+
+    private fun createExternalOesTexture(): Int {
+        val textures = IntArray(1)
+        GLES20.glGenTextures(1, textures, 0)
+        val texId = textures[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        return texId
+    }
+
+    private fun createProgram(vertexSource: String, fragmentSource: String): Int {
+        val vertexShader = compileShader(GLES20.GL_VERTEX_SHADER, vertexSource)
+        val fragmentShader = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vertexShader)
+        GLES20.glAttachShader(program, fragmentShader)
+        GLES20.glLinkProgram(program)
+        val linkStatus = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
+        if (linkStatus[0] == 0) {
+            val error = GLES20.glGetProgramInfoLog(program)
+            GLES20.glDeleteProgram(program)
+            throw RuntimeException("Could not link GL program: $error")
+        }
+        GLES20.glDeleteShader(vertexShader)
+        GLES20.glDeleteShader(fragmentShader)
+        return program
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        val compiled = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+        if (compiled[0] == 0) {
+            val error = GLES20.glGetShaderInfoLog(shader)
+            GLES20.glDeleteShader(shader)
+            throw RuntimeException("Could not compile shader $type: $error")
+        }
+        return shader
+    }
+
+    companion object {
+        private const val TAG = "SmoothGlRenderer"
+        private const val FLOAT_SIZE_BYTES = 4
+        private const val EGL_RECORDABLE_ANDROID = 0x3142
+        const val MIN_ZOOM = 0.6f
+        const val MAX_ZOOM = 5.0f
+        const val DEFAULT_ZOOM = 1.0f
+
+        private const val MANUAL_SMOOTH_DURATION_SEC = 0.055f
+        private const val LENS_SWITCH_FADE_SEC = 0.16f
+        private const val LENS_SWITCH_IN_LEAD_ZOOM = 0.82f
+        // Mode Foto: hanya lompatan preset yang benar-benar jauh yang memakai
+        // pre-trigger scaling+crossfade. Perpindahan mepet atau
+        // geseran pelan memulai crossfade tepat di batas 1.0x agar scaling
+        // Wide tidak membeku.
+        private const val PHOTO_FAR_JUMP_LOG_THRESHOLD = 0.65f
+        private const val LOG_MIN_ZOOM = -0.5108256f  // ln(0.60)
+        // tau=0.14s → smooth VCM micro-steps di jarak 0.5m–3m tanpa jitter parallax
+        // deadband=0.015 diopter → abaikan langkah mikro motor fokus yang tidak terasa
+        private const val DIOPTER_EMA_TAU_SEC = 0.14f
+        private const val DIOPTER_DEADBAND = 0.015f
+        private const val FOCUS_RANGE_FALLBACK_SPAN = 0.20f
+        private const val ISP_ZOOM_RING_SIZE = 24
+        private const val UI_ZOOM_NOTIFY_INTERVAL_NS = 50_000_000L
+        private const val RECORD_MIN_INTERVAL_30FPS_NS = 25_000_000L
+        private const val RECORD_STEP_30FPS_NS = 33_333_333L
+        private const val RECORD_MIN_INTERVAL_24FPS_NS = 35_000_000L
+        private const val RECORD_STEP_24FPS_NS = 41_666_667L
+        private const val RECORD_MAX_DRIFT_NS = 100_000_000L
+
+        // EIS Constants
+        const val EIS_CROP_SCALE = 1.30f
+        const val MAX_PITCH = 0.14f       // ~8 degrees (vertical pitch limit)
+        const val MAX_YAW = 0.16f         // ~9 degrees (horizontal yaw limit)
+        const val MAX_ROLL = 0.055f       // ~3.15 degrees (roll limit)
+        const val JITTER_THRESHOLD = 0.30f  // rad/s
+        const val FAST_MOVE_THRESHOLD = 2.2f  // rad/s
+        const val WASHOUT_RATE_MIN = 1.8f
+        const val WASHOUT_RATE_MAX = 5.5f
+
+        private val QUAD_VERTICES = floatArrayOf(
+            -1.0f, -1.0f,
+            1.0f, -1.0f,
+            -1.0f, 1.0f,
+            1.0f, 1.0f
+        )
+
+        private val QUAD_TEX_COORDS = floatArrayOf(
+            0.0f, 0.0f,
+            1.0f, 0.0f,
+            0.0f, 1.0f,
+            1.0f, 1.0f
+        )
+
+        private const val VERTEX_SHADER = """
+            uniform mat4 uMvpMatrix;
+            uniform mat4 uEisMatrix;
+            uniform mat4 uWideTexMatrix;
+            uniform mat4 uUltraTexMatrix;
+            uniform int uRenderMode;
+            uniform float uUltraScale;
+            uniform vec2 uUltraOffset;
+            attribute vec4 aPosition;
+            attribute vec4 aTexCoord;
+            varying vec2 vTexCoord;
+            varying vec2 vRawWideUv;
+
+            void main() {
+                gl_Position = uMvpMatrix * uEisMatrix * aPosition;
+                if (uRenderMode == 0) {
+                    vRawWideUv = vec2(0.5, 0.5);
+                    vec2 ultraPos = (aPosition.xy - uUltraOffset) / uUltraScale;
+                    vec2 ultraUv = ultraPos * 0.5 + 0.5;
+                    vTexCoord = (uUltraTexMatrix * vec4(clamp(ultraUv, 0.0, 1.0), 0.0, 1.0)).xy;
+                } else {
+                    vRawWideUv = aTexCoord.xy;
+                    vTexCoord = (uWideTexMatrix * vec4(aTexCoord.xy, 0.0, 1.0)).xy;
+                }
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            varying vec2 vRawWideUv;
+            uniform samplerExternalOES uWideTex;
+            uniform samplerExternalOES uUltraTex;
+            uniform int uRenderMode;
+            uniform float uWideAlpha;
+            uniform float uEdgeFeather;
+
+            void main() {
+                if (uRenderMode == 0) {
+                    gl_FragColor = vec4(texture2D(uUltraTex, vTexCoord).rgb, 1.0);
+                    return;
+                }
+                vec4 wideColor = texture2D(uWideTex, vTexCoord);
+                float alpha = uWideAlpha;
+                if (uEdgeFeather > 0.5) {
+                    float edgeX = smoothstep(0.0, 0.02, vRawWideUv.x) * (1.0 - smoothstep(0.98, 1.0, vRawWideUv.x));
+                    float edgeY = smoothstep(0.0, 0.02, vRawWideUv.y) * (1.0 - smoothstep(0.98, 1.0, vRawWideUv.y));
+                    alpha = clamp(uWideAlpha * edgeX * edgeY, 0.0, 1.0);
+                }
+                gl_FragColor = vec4(wideColor.rgb, alpha);
+            }
+        """
+    }
+}

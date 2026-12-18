@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SmoothDualCam</string>
+    <string name="lens_ultrawide">0.6x</string>
+    <string name="lens_wide">1.0x</string>
+    <string name="permission_needed">Izin kamera dan mikrofon diperlukan untuk preview dan perekaman video.</string>
+    <string name="permission_grant">Izinkan Akses</string>
+</resources>
