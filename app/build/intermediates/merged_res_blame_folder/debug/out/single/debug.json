@@ -1,46 +1,42 @@
 [
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_record_stop.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_record_stop.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_lens_pill_inactive.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_lens_pill_inactive.xml"
     },
     {
         "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/layout_activity_main.xml.flat",
         "source": "com.fynixar.smoothdualcam.app-main-22:/layout/activity_main.xml"
     },
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_record_dot.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_record_dot.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_status_pill.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_status_pill.xml"
     },
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_lens_container.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_lens_container.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_record_stop.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_record_stop.xml"
     },
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_shutter_photo.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_shutter_photo.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_record_dot.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_record_dot.xml"
     },
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_status_pill.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_status_pill.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_timer_pill.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_timer_pill.xml"
     },
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/layout_activity_main.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/layout/activity_main.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_lens_pill_active.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_lens_pill_active.xml"
     },
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_record_ring.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_record_ring.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_shutter_photo.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_shutter_photo.xml"
     },
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_lens_pill_inactive.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_lens_pill_inactive.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_lens_container.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_lens_container.xml"
     },
     {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_timer_pill.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_timer_pill.xml"
-    },
-    {
-        "merged": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_lens_pill_active.xml.flat",
-        "source": "/home/fynixar/.gradle/daemon/8.4/com.fynixar.smoothdualcam.app-main-22:/drawable/bg_lens_pill_active.xml"
+        "merged": "com.fynixar.smoothdualcam.app-merged_res-20:/drawable_bg_record_ring.xml.flat",
+        "source": "com.fynixar.smoothdualcam.app-main-22:/drawable/bg_record_ring.xml"
     }
 ]

@@ -3358,6 +3358,23 @@
                     }
                 },
                 {
+                    "source": "/home/fynixar/Projects/smoothcam/app/src/main/res/values/strings.xml",
+                    "from": {
+                        "startLines": "2,3,4,6,5",
+                        "startColumns": "4,4,4,4,4",
+                        "startOffsets": "55,106,154,314,197",
+                        "endColumns": "50,47,42,58,116",
+                        "endOffsets": "101,149,192,368,309"
+                    },
+                    "to": {
+                        "startLines": "298,306,307,308,309",
+                        "startColumns": "4,4,4,4,4",
+                        "startOffsets": "19387,19949,19997,20040,20099",
+                        "endColumns": "50,47,42,58,116",
+                        "endOffsets": "19433,19992,20035,20094,20211"
+                    }
+                },
+                {
                     "source": "/home/fynixar/.gradle/caches/transforms-3/6dcb0a91772771d64cfeed44ae87ab30/transformed/savedstate-1.2.0/res/values/values.xml",
                     "from": {
                         "startLines": "2",
@@ -3372,6 +3389,25 @@
                         "startOffsets": "16957",
                         "endColumns": "53",
                         "endOffsets": "17006"
+                    }
+                },
+                {
+                    "source": "/home/fynixar/Projects/smoothcam/app/src/main/res/values/themes.xml",
+                    "from": {
+                        "startLines": "2",
+                        "startColumns": "4",
+                        "startOffsets": "55",
+                        "endLines": "6",
+                        "endColumns": "12",
+                        "endOffsets": "373"
+                    },
+                    "to": {
+                        "startLines": "1718",
+                        "startColumns": "4",
+                        "startOffsets": "114060",
+                        "endLines": "1722",
+                        "endColumns": "12",
+                        "endOffsets": "114378"
                     }
                 },
                 {
@@ -3406,23 +3442,6 @@
                         "startOffsets": "19304",
                         "endColumns": "82",
                         "endOffsets": "19382"
-                    }
-                },
-                {
-                    "source": "/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/res/values/strings.xml",
-                    "from": {
-                        "startLines": "2,3,4,6,5",
-                        "startColumns": "4,4,4,4,4",
-                        "startOffsets": "55,106,154,314,197",
-                        "endColumns": "50,47,42,58,116",
-                        "endOffsets": "101,149,192,368,309"
-                    },
-                    "to": {
-                        "startLines": "298,306,307,308,309",
-                        "startColumns": "4,4,4,4,4",
-                        "startOffsets": "19387,19949,19997,20040,20099",
-                        "endColumns": "50,47,42,58,116",
-                        "endOffsets": "19433,19992,20035,20094,20211"
                     }
                 },
                 {
@@ -3476,25 +3495,6 @@
                         "startOffsets": "16897",
                         "endColumns": "59",
                         "endOffsets": "16952"
-                    }
-                },
-                {
-                    "source": "/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/res/values/themes.xml",
-                    "from": {
-                        "startLines": "2",
-                        "startColumns": "4",
-                        "startOffsets": "55",
-                        "endLines": "6",
-                        "endColumns": "12",
-                        "endOffsets": "373"
-                    },
-                    "to": {
-                        "startLines": "1718",
-                        "startColumns": "4",
-                        "startOffsets": "114060",
-                        "endLines": "1722",
-                        "endColumns": "12",
-                        "endOffsets": "114378"
                     }
                 },
                 {

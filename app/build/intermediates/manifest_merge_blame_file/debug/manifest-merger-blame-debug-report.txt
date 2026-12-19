@@ -9,27 +9,27 @@
 9        android:targetSdkVersion="33" />
 10
 11    <uses-permission android:name="android.permission.CAMERA" />
-11-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:4:5-65
-11-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:4:22-62
+11-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:4:5-65
+11-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:4:22-62
 12    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-12-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:5:5-71
-12-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:5:22-68
+12-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:5:5-71
+12-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:5:22-68
 13    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
-13-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:6:5-85
-13-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:6:22-82
+13-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:6:5-85
+13-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:6:22-82
 14
 15    <uses-feature
-15-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:8:5-10:35
+15-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:8:5-10:35
 16        android:name="android.hardware.camera"
-16-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:9:9-47
+16-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:9:9-47
 17        android:required="true" />
-17-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:10:9-32
+17-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:10:9-32
 18    <uses-feature
-18-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:11:5-13:35
+18-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:11:5-13:35
 19        android:glEsVersion="0x00020000"
-19-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:12:9-41
+19-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:12:9-41
 20        android:required="true" />
-20-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:13:9-32
+20-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:13:9-32
 21
 22    <permission
 22-->[androidx.core:core:1.10.1] /home/fynixar/.gradle/caches/transforms-3/e9e8fa36e9ad20b4c7e1258591977082/transformed/core-1.10.1/AndroidManifest.xml:22:5-24:47
@@ -43,36 +43,36 @@
 26-->[androidx.core:core:1.10.1] /home/fynixar/.gradle/caches/transforms-3/e9e8fa36e9ad20b4c7e1258591977082/transformed/core-1.10.1/AndroidManifest.xml:26:22-94
 27
 28    <application
-28-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:15:5-29:19
+28-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:15:5-29:19
 29        android:allowBackup="false"
-29-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:16:9-36
+29-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:16:9-36
 30        android:appComponentFactory="androidx.core.app.CoreComponentFactory"
 30-->[androidx.core:core:1.10.1] /home/fynixar/.gradle/caches/transforms-3/e9e8fa36e9ad20b4c7e1258591977082/transformed/core-1.10.1/AndroidManifest.xml:28:18-86
 31        android:debuggable="true"
 32        android:extractNativeLibs="false"
 33        android:label="@string/app_name"
-33-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:17:9-41
+33-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:17:9-41
 34        android:supportsRtl="true"
-34-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:18:9-35
+34-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:18:9-35
 35        android:theme="@style/Theme.SmoothDualCam" >
-35-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:19:9-51
+35-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:19:9-51
 36        <activity
-36-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:20:9-28:20
+36-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:20:9-28:20
 37            android:name="com.fynixar.smoothdualcam.MainActivity"
-37-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:21:13-41
+37-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:21:13-41
 38            android:exported="true"
-38-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:22:13-36
+38-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:22:13-36
 39            android:screenOrientation="portrait" >
-39-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:23:13-49
+39-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:23:13-49
 40            <intent-filter>
-40-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:24:13-27:29
+40-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:24:13-27:29
 41                <action android:name="android.intent.action.MAIN" />
-41-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:25:17-69
-41-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:25:25-66
+41-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:25:17-69
+41-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:25:25-66
 42
 43                <category android:name="android.intent.category.LAUNCHER" />
-43-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:26:17-77
-43-->/home/fynixar/Projects/SmoothDualCam (Copy) backup (Copy)/app/src/main/AndroidManifest.xml:26:27-74
+43-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:26:17-77
+43-->/home/fynixar/Projects/smoothcam/app/src/main/AndroidManifest.xml:26:27-74
 44            </intent-filter>
 45        </activity>
 46
