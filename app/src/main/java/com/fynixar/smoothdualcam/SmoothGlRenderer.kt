@@ -251,17 +251,30 @@ class SmoothGlRenderer(
     /** 
      * Effective EIS state considering mode and zoom level.
      * - Video Mode: follows user's isEisEnabled toggle.
-     * - Photo Mode: auto-enabled when renderedZoom > 2.0f (with hysteresis), 
-     *   disabled when renderedZoom <= 2.0f.
+     * - Photo Mode: auto-enabled with hysteresis (on > 2.10f, off <= 1.95f) 
+     *   to avoid flicker at the 2.0x boundary.
      */
-    private val isEisEffectivelyEnabled: Boolean
+    private val isEffectiveEisActive: Boolean
         get() {
             if (isPhotoMode) {
-                // Hysteresis: enable above 2.02f, disable below 1.98f to avoid flicker at boundary
-                return renderedZoom > 2.02f
+                // Hysteresis: enable above 2.10f, disable at or below 1.95f.
+                // In the blend zone (1.95f..2.10f), default to active to avoid
+                // flickering during zoom animations that pass through 2.0x.
+                return when {
+                    renderedZoom > 2.10f -> true
+                    renderedZoom <= 1.95f -> false
+                    else -> true
+                }
             }
             return isEisEnabled
         }
+
+    /** 
+     * @deprecated Use isEffectiveEisActive instead. Kept for backward compatibility during transition.
+     */
+    @Deprecated("Use isEffectiveEisActive", ReplaceWith("isEffectiveEisActive"))
+    private val isEisEffectivelyEnabled: Boolean
+        get() = isEffectiveEisActive
     
     // Gyro sensor type tracking for bias compensation
     @Volatile
@@ -366,9 +379,6 @@ class SmoothGlRenderer(
     val rsV2Flag: Int
         get() = 1
 
-    // Dynamic fc is only used by Action Mode. Normal Video Mode uses the
-    // constant cutoffs below (no velocity-adaptive envelope).
-
     // RS_BUDGET is constant 0.08 per spec
     val eisRsBudgetValue: Float
         get() = RS_BUDGET
@@ -466,85 +476,6 @@ class SmoothGlRenderer(
         requestRenderSafely()
     }
 
-    // Action Mode (extreme stabilization with Ultrawide crop)
-    @Volatile
-    private var isActionModeEnabled = false
-    @Volatile
-    private var actionCropScale = 1.375f  // Fixed 22mm = 1.375x crop from 16mm Ultrawide
-    @Volatile
-    private var actionModePendingEnter = false
-    @Volatile
-    private var actionModePendingExitToWide = false
-    @Volatile
-    private var actionEnterPrevUltraTs = 0L
-    @Volatile
-    private var actionExitPrevWideTs = 0L
-    @Volatile
-    private var actionExitTargetZoom = ACTION_MODE_OUTER_ZOOM
-    @Volatile
-    var onActionModeUltraReady: (() -> Unit)? = null
-
-    fun setActionModeEnabled(
-        enabled: Boolean,
-        cropScale: Float,
-        targetZoomAfterExit: Float = ACTION_MODE_OUTER_ZOOM
-    ) {
-        // Action Mode: fixed 1.3x (20mm) crop from 16mm Ultrawide sensor
-        val clampedScale = ACTION_MODE_CROP_SCALE
-        if (isActionModeEnabled == enabled && actionCropScale == clampedScale && !enabled) {
-            // Even when already disabled, ensure exit target zoom if requested
-            return
-        }
-        val wasEnabled = isActionModeEnabled
-        isActionModeEnabled = enabled
-        actionCropScale = clampedScale
-
-        if (enabled && !wasEnabled) {
-            // Entering Action Mode: lock outer zoom to 1.0f, wait for first fresh stUltra frame
-            // before switching displayedIsUltra = true or closing wideSlot.
-            actionModePendingExitToWide = false
-            actionEnterPrevUltraTs = frameTsNsUltra
-            actionModePendingEnter = true
-            
-            // Lock zoom to 1.0f (1.3x crop applied in EIS, not vertex zoom)
-            setZoomImmediate(ACTION_MODE_OUTER_ZOOM)
-            
-            if (glSurfaceView.renderMode != GLSurfaceView.RENDERMODE_CONTINUOUSLY) {
-                glSurfaceView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-            }
-        } else if (!enabled && wasEnabled) {
-            actionModePendingEnter = false
-            val clampedTarget = targetZoomAfterExit.coerceIn(minAllowedZoom, getMaxZoom())
-            actionExitTargetZoom = clampedTarget
-            if (clampedTarget >= 1.0f) {
-                // Exiting to Wide (>= 1.0x): keep displaying Ultra until stWide delivers
-                // its first fresh valid frame so preview never freezes or goes blank.
-                actionExitPrevWideTs = frameTsNsWide
-                actionModePendingExitToWide = true
-                if (glSurfaceView.renderMode != GLSurfaceView.RENDERMODE_CONTINUOUSLY) {
-                    glSurfaceView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-                }
-            } else {
-                actionModePendingExitToWide = false
-                setZoomImmediate(clampedTarget)
-            }
-        }
-
-        resetEisComputationCache()
-        requestRenderSafely()
-    }
-
-    fun setActionModeActive(
-        active: Boolean,
-        cropScale: Float = actionCropScale,
-        targetZoomAfterExit: Float = ACTION_MODE_OUTER_ZOOM
-    ) = setActionModeEnabled(active, cropScale, targetZoomAfterExit)
-
-    val isActionModeActive: Boolean get() = isActionModeEnabled
-    val isActionModeDisplayActive: Boolean
-        get() = (isActionModeEnabled && !actionModePendingEnter) || actionModePendingExitToWide
-    val actionCropScaleValue: Float get() = actionCropScale
-
     val eisWideRsFactorValue: Float get() = wideRsFactor
     val eisUltraRsFactorValue: Float get() = ultraRsFactor
 
@@ -602,13 +533,6 @@ class SmoothGlRenderer(
     @Volatile
     private var gyroSampleCount = 0  // tracks how many valid samples have been recorded
 
-    // Low-pass velocity envelope (50 ms) to separate micro-shake from intentional pan/tilt.
-    // Updated each gyro sample; used as input to dynamicFc() so back-and-forth 8–12 Hz
-    // jitter cancels out, while sustained same-direction motion reads full speed.
-    private var velEnvPitch = 0f
-    private var velEnvYaw = 0f
-    private var velEnvRoll = 0f
-
     // Video-mode frame timestamps for EIS interpolation (set each frame from SurfaceTexture)
     private var frameTsNsWide = 0L
     private var frameTsNsUltra = 0L
@@ -634,13 +558,6 @@ class SmoothGlRenderer(
         FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     }
     
-    // Action Mode EIS: dedicated matrices for recording (preview uses identity)
-    private val actionEisMatrixUltra = FloatArray(16)
-    private val actionEisRowMatricesUltra = Array(EIS_ROW_MATRIX_COUNT) {
-        FloatArray(16).also { Matrix.setIdentityM(it, 0) }
-    }
-    private val actionEisRowDebugUltra = EisFrameDebug()
-    
     private val eisRowIdentity = Array(EIS_ROW_MATRIX_COUNT) {
         FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     }
@@ -651,7 +568,7 @@ class SmoothGlRenderer(
     private val rowPointOut = FloatArray(4)
 
     // Perspective-correct normal-mode mesh data captured alongside the per-row EIS
-    // computation. Kept separate from Action Mode, which still uses the matrix path.
+    // computation.
     private class PerspectiveMeshState(rowCount: Int) {
         val yaw = FloatArray(rowCount)
         val pitch = FloatArray(rowCount)
@@ -778,8 +695,6 @@ class SmoothGlRenderer(
     private var eisComputedWideOpticalScale = Float.NaN
     private var eisComputedWideVertexZoom = Float.NaN
     private var eisComputedUltraOpticalScale = Float.NaN
-    private var eisComputedActionModeEnabled = false
-    private var eisComputedActionCropScale = Float.NaN
     private var eisComputedRsV2 = true
 
     // Getters for debug log metadata
@@ -807,28 +722,6 @@ class SmoothGlRenderer(
     private val frameLogEntries = mutableListOf<FrameLogEntry>()
     private val frameLogLock = Any()
     private var frameIndex = 0
-
-    // Action Mode Post-Stabilization Recording
-    // Records frame timestamps and gyro data for zero-phase post-processing
-    @Volatile
-    private var isActionModeRecording = false
-    private var actionModeRawVideoPath: String? = null
-    private val actionModeFrameTimestamps = mutableListOf<Long>()
-    private val actionModeGyroSamples = mutableListOf<ActionModeGyroSample>()
-    private val actionModeDataLock = Any()
-    
-    // Callback for MainActivity to handle post-stabilization
-    @Volatile
-    private var onActionModeRecordingStart: (() -> Unit)? = null
-    @Volatile
-    private var onActionModeRecordingStop: ((String) -> Unit)? = null  // raw video path
-
-    data class ActionModeGyroSample(
-        val sensorTimestampNs: Long,
-        val remappedWx: Float,
-        val remappedWy: Float,
-        val remappedWz: Float
-    )
 
     // CaptureResult timing data, keyed by SENSOR_TIMESTAMP. Results normally arrive
     // after the corresponding SurfaceTexture frame is drawn, so the values are
@@ -946,61 +839,6 @@ class SmoothGlRenderer(
             frameLogEntries.toList()
         }
         return Pair(gyroLogEntries.toList(), frameSnapshot)
-    }
-
-    // Action Mode Post-Stabilization Recording API
-    fun setActionModeRecordingCallbacks(
-        onStart: (() -> Unit)?,
-        onStop: ((String) -> Unit)?
-    ) {
-        onActionModeRecordingStart = onStart
-        onActionModeRecordingStop = onStop
-    }
-
-    fun startActionModeRecording(rawVideoPath: String) {
-        synchronized(actionModeDataLock) {
-            actionModeRawVideoPath = rawVideoPath
-            actionModeFrameTimestamps.clear()
-            actionModeGyroSamples.clear()
-            isActionModeRecording = true
-        }
-        onActionModeRecordingStart?.invoke()
-    }
-
-    fun stopActionModeRecording(): Pair<String, Pair<List<Long>, List<ActionModeGyroSample>>>? {
-        val wasRecording = synchronized(actionModeDataLock) {
-            val result = isActionModeRecording
-            isActionModeRecording = false
-            result
-        }
-        if (!wasRecording) return null
-        
-        val rawPath = actionModeRawVideoPath ?: return null
-        val frameTsSnapshot = synchronized(actionModeDataLock) {
-            actionModeFrameTimestamps.toList()
-        }
-        val gyroSnapshot = synchronized(actionModeDataLock) {
-            actionModeGyroSamples.toList()
-        }
-        actionModeRawVideoPath = null
-        onActionModeRecordingStop?.invoke(rawPath)
-        return Pair(rawPath, Pair(frameTsSnapshot, gyroSnapshot))
-    }
-
-    private fun recordActionModeFrame(frameTimestampNs: Long) {
-        if (isActionModeRecording) {
-            synchronized(actionModeDataLock) {
-                actionModeFrameTimestamps.add(frameTimestampNs)
-            }
-        }
-    }
-
-    private fun recordActionModeGyroSample(sample: ActionModeGyroSample) {
-        if (isActionModeRecording) {
-            synchronized(actionModeDataLock) {
-                actionModeGyroSamples.add(sample)
-            }
-        }
     }
 
     /**
@@ -1415,18 +1253,6 @@ class SmoothGlRenderer(
         } else 0.005f
         lastGyroTimestampNs = event.timestamp
 
-        // UNCONDITIONALLY record gyro sample for Action Mode post-stabilization
-        // This runs independently of EIS state, photo/calibration mode, or LOG recording.
-        // We need full-duration gyro data for post-stabilization filtfilt.
-        if (isActionModeRecording) {
-            recordActionModeGyroSample(ActionModeGyroSample(
-                sensorTimestampNs = event.timestamp,
-                remappedWx = remappedWx,
-                remappedWy = remappedWy,
-                remappedWz = remappedWz
-            ))
-        }
-
         // Only process if EIS is effectively active
         if (!isEisEffectivelyEnabled || isCalibrationMode) {
             // Still log if debug CSV recording
@@ -1503,85 +1329,36 @@ class SmoothGlRenderer(
                 ringFcYaw[nextSlot] = 0f
                 ringFcRoll[nextSlot] = 0f
             } else {
-                // 2) Track smoothed angular speed per axis (for adaptive cutoff in Action Mode)
+                // 2) Track smoothed angular speed per axis
                 val totalAbs = abs(dx) + abs(dy) + abs(dz)
                 wAbs[nextSlot] = wAbs[prev] + (totalAbs - wAbs[prev]) * (dt * 31f).coerceAtMost(1f)
 
                 // 3) Low-pass filter (path s).
-                //    Normal mode: constant fc per axis/lens (no velocity-adaptive boost).
-                //    Action Mode: velocity-adaptive fc with 50 ms low-pass envelope.
+                //    Normal mode: constant fc per axis/lens.
                 val errorHysteresis = EIS_ERROR_HYSTERESIS
                 val isWideLens = committedIsWide
 
-                // Action Mode keeps a private constant base fc scale (no UI control).
-                val baseFcScale = ACTION_BASE_FC_SCALE
-
-                // Action Mode: dedicated fcMin/fcMax for pitch/yaw (0.16/1.15 Hz) and roll (0.14 Hz)
-                // Uses ACTION_DYNAMIC_FC_VELOCITY_THRESHOLD (~25°/s) for velocity-adaptive boost
-                val actionModeFcMin = if (isActionModeEnabled) ACTION_FC_MIN_HZ else -1f
-                val actionModeFcMax = if (isActionModeEnabled) ACTION_FC_MAX_HZ else -1f
-                val actionModeRollFc = if (isActionModeEnabled) ACTION_ROLL_FC_HZ else -1f
-
-                // --- Velocity envelope (50 ms low-pass), Action Mode only ---
-                val dtSec = dtClamped
-                val alphaEnv = dtSec / (DYNAMIC_FC_ENV_TAU_SEC + dtSec)
-                velEnvPitch += alphaEnv * (abs(dx) - velEnvPitch)
-                velEnvYaw   += alphaEnv * (abs(dy) - velEnvYaw)
-                velEnvRoll  += alphaEnv * (abs(dz) - velEnvRoll)
-
-                fun dynamicFc(fcMinUser: Float, axisEnvVel: Float): Float {
-                    // Only called in Action Mode (isActionModeEnabled == true)
-                    val effectiveFcMin = if (actionModeFcMin > 0f) actionModeFcMin else fcMinUser
-                    val fcMin = effectiveFcMin * baseFcScale
-                    val effectiveFcMax = if (actionModeFcMax > 0f) actionModeFcMax else DYNAMIC_FC_MAX_HZ
-                    val effectiveThreshold = if (actionModeFcMin > 0f) ACTION_DYNAMIC_FC_VELOCITY_THRESHOLD else DYNAMIC_FC_VELOCITY_THRESHOLD_HIGH
-                    val fcMax = max(fcMin, effectiveFcMax * baseFcScale)
-                    // Smoothstep interpolation between thresholds
-                    val t = ((axisEnvVel - DYNAMIC_FC_VELOCITY_THRESHOLD_LOW) /
-                        (effectiveThreshold - DYNAMIC_FC_VELOCITY_THRESHOLD_LOW).toFloat())
-                        .coerceIn(0f, 1f)
-                    // Smoothstep: 3t² - 2t³
-                    val smoothT = t * t * (3f - 2f * t)
-                    return fcMin + (fcMax - fcMin) * smoothT
-                }
-
                 // Pitch (sensor X -> display vertical)
                 val errP = aPitch[nextSlot] - sPitch[prev]
-                val fcP: Float = if (isActionModeEnabled) {
-                    dynamicFc(if (isWideLens) fcWidePitch else fcUltraPitch, velEnvPitch)
-                } else {
-                    normalFcPitch(isWideLens)
-                }
+                val fcP: Float = normalFcPitch(isWideLens)
                 val alphaP = 1f - exp(-6.2832f * fcP * dtClamped)
                 sPitch[nextSlot] = sPitch[prev] + errP * alphaP
 
                 // Yaw (sensor Y -> display horizontal)
                 val errY = aYaw[nextSlot] - sYaw[prev]
-                val fcY: Float = if (isActionModeEnabled) {
-                    dynamicFc(if (isWideLens) fcWideYaw else fcUltraYaw, velEnvYaw)
-                } else {
-                    normalFcYaw(isWideLens)
-                }
+                val fcY: Float = normalFcYaw(isWideLens)
                 val alphaY = 1f - exp(-6.2832f * fcY * dtClamped)
                 sYaw[nextSlot] = sYaw[prev] + errY * alphaY
 
                 // Roll (sensor Z -> display rotation) - use dedicated Roll fc per lens
                 val errR = aRoll[nextSlot] - sRoll[prev]
-                val fcR: Float
-                val alphaR: Float
-                if (isActionModeEnabled) {
-                    // Action Mode keeps the exact existing dynamic-fc path.
-                    fcR = dynamicFc(actionModeRollFc, velEnvRoll)
-                    alphaR = 1f - exp(-6.2832f * fcR * dtClamped)
-                } else {
-                    // Normal mode: Roll fc is a literal-Hz value. tau = 1 / (2π·fc)
-                    // is evaluated in Double so low cutoffs at 60 fps never
-                    // underflow/stalls sRoll.
-                    fcR = normalFcRoll(isWideLens)
-                    val tauSec = 1.0 / (2.0 * Math.PI * fcR.toDouble())
-                    val dtSecD = dtClamped.toDouble()
-                    alphaR = (dtSecD / (tauSec + dtSecD)).toFloat()
-                }
+                // Normal mode: Roll fc is a literal-Hz value. tau = 1 / (2π·fc)
+                // is evaluated in Double so low cutoffs at 60 fps never
+                // underflow/stalls sRoll.
+                val fcR: Float = normalFcRoll(isWideLens)
+                val tauSec = 1.0 / (2.0 * Math.PI * fcR.toDouble())
+                val dtSecD = dtClamped.toDouble()
+                val alphaR = (dtSecD / (tauSec + dtSecD)).toFloat()
                 sRoll[nextSlot] = sRoll[prev] + errR * alphaR
 
                 ringFcPitch[nextSlot] = fcP
@@ -1590,23 +1367,11 @@ class SmoothGlRenderer(
 
                 // Limiter v2.1 (always ON): err = a - s; clamp to ±1.4L; s = a - err;
                 // out = soft knee of err (saturates at L). The ring stores out.
-                // Normal mode uses the new crop-1.2 angle limits; Action Mode keeps its
-                // exact previous LIMITER_V21 limits.
-                val lPitch = if (isActionModeEnabled) {
-                    if (isWideLens) LIMITER_V21_WIDE_PITCH_L else LIMITER_V21_ULTRA_PITCH_L
-                } else {
-                    if (isWideLens) LIMITER_V2_WIDE_PITCH_L else LIMITER_V2_ULTRA_PITCH_L
-                }
-                val lYaw = if (isActionModeEnabled) {
-                    if (isWideLens) LIMITER_V21_WIDE_YAW_L else LIMITER_V21_ULTRA_YAW_L
-                } else {
-                    if (isWideLens) LIMITER_V2_WIDE_YAW_L else LIMITER_V2_ULTRA_YAW_L
-                }
-                // Normal mode uses the widened per-lens roll headroom; Action Mode
-                // keeps LIMITER_V2_ROLL_L exactly as before.
-                val lRoll = if (isActionModeEnabled) {
-                    LIMITER_V2_ROLL_L
-                } else if (isWideLens) {
+                // Normal mode uses the crop-1.2 angle limits.
+                val lPitch = if (isWideLens) LIMITER_V2_WIDE_PITCH_L else LIMITER_V2_ULTRA_PITCH_L
+                val lYaw = if (isWideLens) LIMITER_V2_WIDE_YAW_L else LIMITER_V2_ULTRA_YAW_L
+                // Normal mode uses the widened per-lens roll headroom.
+                val lRoll = if (isWideLens) {
                     NORMAL_MAX_ROLL_WIDE_RAD
                 } else {
                     NORMAL_MAX_ROLL_ULTRA_RAD
@@ -1625,14 +1390,10 @@ class SmoothGlRenderer(
                 val errR2 = (aRoll[nextSlot] - sRoll[nextSlot])
                     .coerceIn(-1.4f * lRoll, 1.4f * lRoll)
                 sRoll[nextSlot] = aRoll[nextSlot] - errR2
-                // Action Mode keeps the soft-knee in the ring. Normal mode stores the
-                // hard-clamped value here; buildEisMatrixFromPose applies the smooth
-                // 80%-to-100% knee exactly once for the final roll correction.
-                gyroCorr[nextSlot * 3 + 2] = if (isActionModeEnabled) {
-                    softKneeLimiter(errR2, lRoll)
-                } else {
-                    errR2.coerceIn(-lRoll, lRoll)
-                }
+                // Normal mode stores the hard-clamped value here;
+                // buildEisMatrixFromPose applies the smooth 80%-to-100% knee
+                // exactly once for the final roll correction.
+                gyroCorr[nextSlot * 3 + 2] = errR2.coerceIn(-lRoll, lRoll)
             }
 
             // Update stabilized angles (smooth path)
@@ -1812,11 +1573,12 @@ class SmoothGlRenderer(
      * Starts a preset zoom animation and returns the actual scaled duration in ms so the
      * camera settle fallback can stay safely above it.
      *
-     * The DURATION slider is normalized to a full sweep based on mode:
-     *   Photo: 0.6x -> 5.0x (FULL_ZOOM_SPAN_PHOTO = 4.4f)
-     *   Video: 0.6x -> 10.0x (FULL_ZOOM_SPAN_VIDEO = 9.4f)
+     * The DURATION slider is normalized against the preset span based on mode:
+     *   Photo: 0.6x -> 5.0x (PRESET_ZOOM_SPAN_PHOTO = 4.4f)
+     *   Video: 0.6x -> 2.0x preset range (PRESET_ZOOM_SPAN_VIDEO = 1.4f)
      * blended with a 65% base duration so short jumps stay smooth while long jumps remain
-     * brisk and responsive.
+     * brisk and responsive. Video manual zoom extends to 10.0x, but the preset span must
+     * not be normalized against that manual ceiling or preset jumps become too fast.
      */
     fun animateZoomTo(targetZoom: Float): Long {
         return animateZoomToWithInfo(targetZoom).durationMs
@@ -1861,7 +1623,8 @@ class SmoothGlRenderer(
                 activeAnimEasing = requestedZoomEasing
                 val logDist = abs(targetLog - startLogZoom)
                 val zoomDelta = abs(clamped - startZoom)
-                val frac = (zoomDelta / getFullZoomSpan()).coerceIn(0.0f, 1.0f)
+                val refSpan = if (isPhotoMode) PRESET_ZOOM_SPAN_PHOTO else PRESET_ZOOM_SPAN_VIDEO
+                val frac = (zoomDelta / refSpan).coerceIn(0.0f, 1.0f)
                 val scaledDuration = ((0.65f + 0.35f * frac) * presetZoomDurationSec)
                     .coerceIn(MIN_SCALED_PRESET_DURATION_SEC, MAX_SCALED_PRESET_DURATION_SEC)
                 activeAnimDurationSec = scaledDuration
@@ -2364,8 +2127,7 @@ class SmoothGlRenderer(
             setOnFrameAvailableListener {
                 hasPendingWideFrame.set(true)
                 if (!displayedIsUltra || isCrossFading || isAnimating ||
-                    lensSwitchProgress < 1.0f || isCalibrationMode || !hasReceivedWideFrame ||
-                    actionModePendingExitToWide
+                    lensSwitchProgress < 1.0f || isCalibrationMode || !hasReceivedWideFrame
                 ) {
                     requestRenderSafely()
                 }
@@ -2378,8 +2140,7 @@ class SmoothGlRenderer(
             setOnFrameAvailableListener {
                 hasPendingUltraFrame.set(true)
                 if (displayedIsUltra || isCrossFading || isAnimating ||
-                    lensSwitchProgress < 1.0f || isCalibrationMode || !hasReceivedUltraFrame ||
-                    actionModePendingEnter
+                    lensSwitchProgress < 1.0f || isCalibrationMode || !hasReceivedUltraFrame
                 ) {
                     requestRenderSafely()
                 }
@@ -2486,77 +2247,11 @@ class SmoothGlRenderer(
             }
         }
 
-        // Resolve Action Mode enter/exit frame-ready handoffs before computing zoom & EIS.
-        var forceUiZoomNotify = false
-        if (isActionModeEnabled && actionModePendingEnter) {
-            if (ultraUpdated && frameTsNsUltra > 0L && frameTsNsUltra != actionEnterPrevUltraTs) {
-                actionModePendingEnter = false
-                synchronized(zoomLock) {
-                    val gen = animGeneration.incrementAndGet()
-                    renderedLogZoom = 0.0f
-                    targetLogZoom = 0.0f
-                    startLogZoom = 0.0f
-                    animElapsed = 0.0f
-                    animDuration = 0.0f
-                    isAnimating = false
-                    isPresetAnimationActive = false
-                    presetAnimationGeneration = -1L
-                    lastSettledGeneration = -1L
-                    resetZoomOutHoldLocked(gen)
-                }
-                renderedZoom = 1.0f
-                displayedIsUltra = true
-                committedIsWide = false
-                resetEisComputationCache()
-                forceUiZoomNotify = true
-                val readyCb = onActionModeUltraReady
-                if (readyCb != null) {
-                    glSurfaceView.post { readyCb.invoke() }
-                }
-            }
-        } else if (!isActionModeEnabled && actionModePendingExitToWide) {
-            if (wideUpdated && frameTsNsWide > 0L && frameTsNsWide != actionExitPrevWideTs) {
-                actionModePendingExitToWide = false
-                val targetZ = actionExitTargetZoom.coerceIn(minAllowedZoom, getMaxZoom())
-                val targetLogZ = ln(targetZ)
-                synchronized(zoomLock) {
-                    val gen = animGeneration.incrementAndGet()
-                    startLogZoom = targetLogZ
-                    targetLogZoom = targetLogZ
-                    renderedLogZoom = targetLogZ
-                    animElapsed = 0.0f
-                    animDuration = 0.0f
-                    isAnimating = false
-                    isPresetAnimationActive = false
-                    notifiedSettledZoom = false
-                    presetAnimationGeneration = -1L
-                    lastSettledGeneration = -1L
-                    resetZoomOutHoldLocked(gen)
-                }
-                renderedZoom = targetZ
-                displayedIsUltra = targetZ < 1.0f
-                committedIsWide = targetZ >= 1.0f
-                resetEisComputationCache()
-                forceUiZoomNotify = true
-            }
-        }
-
-        // Effective Action Mode display state:
-        // - During pending enter: keep showing Wide if available until stUltra delivers a fresh valid frame.
-        // - During pending exit to Wide: keep showing Ultra until stWide delivers a fresh valid frame.
-        val useActionModeRenderPath = when {
-            isActionModeEnabled && !actionModePendingEnter -> true
-            isActionModeEnabled && actionModePendingEnter -> !hasReceivedWideFrame
-            !isActionModeEnabled && actionModePendingExitToWide -> true
-            else -> false
-        }
-
         val nowNs = System.nanoTime()
         // Hold zoom-out animation at the current Wide ISP crop until a confirmed full-FOV
         // Wide frame (confirmedWideIsp <= 1.02f) arrives, with a short safety timeout.
         val zoomOutHoldFloor = maxOf(1.0f, confirmedWideIspForFrame)
-        val zoomOutHoldAllowed = !isPhotoMode && !isCalibrationMode &&
-            !isActionModeEnabled && !useActionModeRenderPath
+        val zoomOutHoldAllowed = !isPhotoMode && !isCalibrationMode
         val zoomUpdate = stepLogZoomAnimation(nowNs, zoomOutHoldFloor, zoomOutHoldAllowed)
         var zoom = zoomUpdate.zoom
 
@@ -2576,8 +2271,8 @@ class SmoothGlRenderer(
                 }
             }
         }
-        renderedZoom = if (useActionModeRenderPath) 1.0f else zoom
-        displayedIsUltra = if (useActionModeRenderPath) true else (zoom < 1.0f)
+        renderedZoom = zoom
+        displayedIsUltra = zoom < 1.0f
         // Sync lens focal gain for EIS
         committedIsWide = !displayedIsUltra
 
@@ -2646,237 +2341,178 @@ class SmoothGlRenderer(
             // MODE FOTO: crossfade + scaling aktif di KEDUA arah (in/out)
             // ============================================================
             
-            // Action Mode override: always use Ultrawide (shouldn't happen as Action Mode forces video mode)
-            if (useActionModeRenderPath) {
+            val isWideActive = zoom >= 1.0f
+
+            // Pre-trigger scaling+crossfade hanya untuk lompatan preset yang
+            // benar-benar jauh (> 0.65 log-distance). Perpindahan mepet atau
+            // geseran pelan memulai crossfade tepat di batas 1.0x agar scaling
+            // Wide tidak membeku di bawah 1.0x.
+            val farPresetJump = isPresetJump &&
+                lastJumpLogDistance > PHOTO_FAR_JUMP_LOG_THRESHOLD
+            val zoomingInToWide = farPresetJump &&
+                !lastIsWideActive &&
+                zoomUpdate.targetZoom >= 0.999f &&
+                zoom >= LENS_SWITCH_IN_LEAD_ZOOM
+            val desiredWideActive = isWideActive || zoomingInToWide
+
+            if (!hasReceivedWideFrame || !hasReceivedUltraFrame) {
                 lensSwitchInitialized = true
-                lastIsWideActive = false
+                lastIsWideActive = isWideActive
                 lensSwitchProgress = 1.0f
-                switchingToWide = false
+                switchingToWide = isWideActive
                 useScalingTransition = false
-                fadeAlpha = 0.0f
+                fadeMix = if (isWideActive) 0.0f else 1.0f
                 isCrossFading = false
-                fadeMix = 1.0f
-                ultraMix = 1.0f
-                
-                val active = resolveActiveParallax(calibration, focusDiopters)
-                val uProgress = 1.0f
-                val ultraScaleRatio = 1.0f + (active.scaleRatio - 1.0f) * uProgress
-                val desiredUltraTotalScale = ultraScaleRatio.coerceAtLeast(1.0f)
-                val maxSafeShift = (desiredUltraTotalScale - 1.0f).coerceAtLeast(0f)
-                
-                wideScale = 1.0f
-                wideOffsetX = 0.0f
-                wideOffsetY = 0.0f
-                ultraScale = (desiredUltraTotalScale / ultraIsp).coerceAtLeast(1.0f)
-                ultraOffsetX = active.offsetX.coerceIn(-maxSafeShift, maxSafeShift)
-                ultraOffsetY = active.offsetY.coerceIn(-maxSafeShift, maxSafeShift)
-                activeAspectMatrix = ultraAspectMatrix
-            } else {
-                val isWideActive = zoom >= 1.0f
-
-                // Pre-trigger scaling+crossfade hanya untuk lompatan preset yang
-                // benar-benar jauh (> 0.65 log-distance). Perpindahan mepet atau
-                // geseran pelan memulai crossfade tepat di batas 1.0x agar scaling
-                // Wide tidak membeku di bawah 1.0x.
-                val farPresetJump = isPresetJump &&
-                    lastJumpLogDistance > PHOTO_FAR_JUMP_LOG_THRESHOLD
-                val zoomingInToWide = farPresetJump &&
-                    !lastIsWideActive &&
-                    zoomUpdate.targetZoom >= 0.999f &&
-                    zoom >= LENS_SWITCH_IN_LEAD_ZOOM
-                val desiredWideActive = isWideActive || zoomingInToWide
-
-                if (!hasReceivedWideFrame || !hasReceivedUltraFrame) {
-                    lensSwitchInitialized = true
-                    lastIsWideActive = isWideActive
-                    lensSwitchProgress = 1.0f
-                    switchingToWide = isWideActive
-                    useScalingTransition = false
-                    fadeMix = if (isWideActive) 0.0f else 1.0f
-                    isCrossFading = false
-                    fadeAlpha = 0.0f
-                } else {
-                if (!lensSwitchInitialized) {
-                    lensSwitchInitialized = true
-                    lastIsWideActive = isWideActive
-                    lensSwitchProgress = 1.0f
-                    switchingToWide = isWideActive
-                    useScalingTransition = false
-                    fadeAlpha = 0.0f
-                } else if (desiredWideActive != lastIsWideActive) {
-                    // Trigger atau reverse crossfade – aktif untuk ZOOM-IN dan ZOOM-OUT.
-                    lensSwitchProgress = if (lensSwitchProgress < 1.0f) {
-                        (1.0f - lensSwitchProgress).coerceIn(0.0f, 1.0f)
-                    } else {
-                        0.0f
-                    }
-                    switchingToWide = desiredWideActive
-                    lastIsWideActive = desiredWideActive
-                    useScalingTransition = true
-                    if (glSurfaceView.renderMode != GLSurfaceView.RENDERMODE_CONTINUOUSLY) {
-                        glSurfaceView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
-                    }
-                }
-
-                if (lensSwitchProgress < 1.0f) {
-                    lensSwitchProgress = (lensSwitchProgress + zoomUpdate.dtSec / LENS_SWITCH_FADE_SEC)
-                        .coerceAtMost(1.0f)
-
-                    // Jangan selesaikan crossfade zoom-in selagi renderedZoom
-                    // masih < 1.0x. Tahan di 0.999 agar Wide terus ikut
-                    // mengecil/membesar bersama zoom, bukan membeku di 1.0.
-                    if (switchingToWide && zoom < 1.0f) {
-                        lensSwitchProgress = lensSwitchProgress.coerceAtMost(0.999f)
-                    }
-
-                    val sFade = lensSwitchProgress * lensSwitchProgress *
-                        (3.0f - 2.0f * lensSwitchProgress)
-                    val wideAlpha = if (switchingToWide) sFade else (1.0f - sFade)
-                    fadeMix = (1.0f - wideAlpha).coerceIn(0.0f, 1.0f)
-                    isCrossFading = lensSwitchProgress < 1.0f
-                    fadeAlpha = if (isCrossFading) 1.0f else 0.0f
-                } else {
-                    fadeMix = if (lastIsWideActive) 0.0f else 1.0f
-                    isCrossFading = false
-                    fadeAlpha = 0.0f
-                    useScalingTransition = false
-                }
-            }
-
-            ultraMix = fadeMix
-            scaleWideDuringCrossfade = fadeAlpha > 0.5f && useScalingTransition
-            val desiredWideTotalScale: Float
-            val desiredUltraTotalScale: Float
-
-            // Skala/offset Ultra aktif saat zoom < 1.0 atau saat crossfade.
-            if (zoom < 1.0f || ultraMix > 0.001f || scaleWideDuringCrossfade) {
-                val active = resolveActiveParallax(calibration, focusDiopters)
-                val activeOffsetX = active.offsetX
-                val activeOffsetY = active.offsetY
-                val activeScaleRatio = active.scaleRatio
-
-                // 0.60x = sensor ultrawide utuh; 1.00x = menyatu dengan Wide.
-                val uZoom = ((zoom - MIN_ZOOM) / (1.0f - MIN_ZOOM)).coerceIn(0f, 1f)
-                val ultraGlobal = if (zoom > 1.0f) zoom else 1.0f
-                desiredUltraTotalScale = ultraGlobal *
-                    (1.0f + (activeScaleRatio - 1.0f) * uZoom)
-
-                val maxSafeShift = (desiredUltraTotalScale - 1.0f).coerceAtLeast(0f)
-                ultraOffsetX = (activeOffsetX * uZoom).coerceIn(-maxSafeShift, maxSafeShift)
-                ultraOffsetY = (activeOffsetY * uZoom).coerceIn(-maxSafeShift, maxSafeShift)
-
-                // Wide mengikuti renderedZoom penuh selama crossfade (bisa < 1.0
-                // sehingga terlihat mengecil/membesar di atas texUltra).
-                desiredWideTotalScale = if (scaleWideDuringCrossfade) {
-                    zoom
-                } else {
-                    zoom.coerceAtLeast(1.0f)
-                }
-
-                if (scaleWideDuringCrossfade && zoom < 1.05f) {
-                    wideOffsetX = ultraOffsetX - (activeOffsetX * zoom)
-                    wideOffsetY = ultraOffsetY - (activeOffsetY * zoom)
-                } else {
-                    wideOffsetX = 0.0f
-                    wideOffsetY = 0.0f
-                }
-            } else {
-                desiredWideTotalScale = zoom
-                wideOffsetX = 0.0f
-                wideOffsetY = 0.0f
-                desiredUltraTotalScale = 1.0f
-                ultraOffsetX = 0.0f
-                ultraOffsetY = 0.0f
-            }
-
-            wideScale = if (scaleWideDuringCrossfade) {
-                // Tanpa floor: Wide boleh < 1.0 selama crossfade agar scaling terlihat.
-                desiredWideTotalScale / wideIsp
-            } else {
-                (desiredWideTotalScale / wideIsp).coerceAtLeast(1.0f)
-            }
-            ultraScale = (desiredUltraTotalScale / ultraIsp).coerceAtLeast(1.0f)
-            activeAspectMatrix = if (ultraMix >= 0.99f) ultraAspectMatrix else wideAspectMatrix
-            }
-        } else {
-            // ============================================================
-            // MODE VIDEO: Unified S-curve log-zoom animation (same as Photo),
-            // but lens crossing at 1.0x is a hard-cut (no crossfade, no PiP scaling).
-            // ============================================================
-            
-            // Action Mode override: always use Ultrawide with actionCropScale in EIS
-            if (useActionModeRenderPath) {
-                // Force Ultrawide rendering with 1.0x display zoom (crop in EIS)
-                lensSwitchInitialized = true
-                lastIsWideActive = false
-                lensSwitchProgress = 1.0f
-                switchingToWide = false
-                useScalingTransition = false
                 fadeAlpha = 0.0f
-                isCrossFading = false
-                fadeMix = 1.0f
-                ultraMix = 1.0f
-                
-                val active = resolveActiveParallax(calibration, focusDiopters)
-                // In Action Mode, we use 1.0x as base zoom, ACTION_MODE_CROP_SCALE (1.3x) applied in EIS
-                // Preview shows static 1.3x crop (via effectiveUltraScale in drawUnifiedQuad)
-                // Encoder uses full sensor (ultraScale=1.0) with Action Mode EIS matrices
-                val uProgress = 1.0f  // Full calibrated parallax at 1.0x
-                val ultraScaleRatio = 1.0f + (active.scaleRatio - 1.0f) * uProgress
-                val desiredUltraTotalScale = ultraScaleRatio.coerceAtLeast(1.0f)
-                val maxSafeShift = (desiredUltraTotalScale - 1.0f).coerceAtLeast(0f)
-                
-                wideScale = 1.0f
-                wideOffsetX = 0.0f
-                wideOffsetY = 0.0f
-                // ultraScale = 1.0 for encoder (full sensor), preview overrides to 1.3 in drawUnifiedQuad
-                ultraScale = 1.0f
-                ultraOffsetX = active.offsetX.coerceIn(-maxSafeShift, maxSafeShift)
-                ultraOffsetY = active.offsetY.coerceIn(-maxSafeShift, maxSafeShift)
-                activeAspectMatrix = ultraAspectMatrix
             } else {
-                val isWideActive = zoom >= 1.0f
-                // Force all lens-transition state to "completed" every frame so
-                // there is never a crossfade or wide-frame scaling overlay in Video.
+            if (!lensSwitchInitialized) {
                 lensSwitchInitialized = true
                 lastIsWideActive = isWideActive
                 lensSwitchProgress = 1.0f
                 switchingToWide = isWideActive
                 useScalingTransition = false
                 fadeAlpha = 0.0f
-                isCrossFading = false
-                fadeMix = if (isWideActive) 0.0f else 1.0f
-                ultraMix = fadeMix
-
-                if (isWideActive) {
-                    // Wide lens active (zoom >= 1.0f): render ONLY texWide
-                    // at exact renderedZoom scale. Never shrink wide below 1.0f.
-                    wideScale = (zoom / wideIsp).coerceAtLeast(1.0f)
-                    wideOffsetX = 0.0f
-                    wideOffsetY = 0.0f
-                    ultraScale = 1.0f
-                    ultraOffsetX = 0.0f
-                    ultraOffsetY = 0.0f
+            } else if (desiredWideActive != lastIsWideActive) {
+                // Trigger atau reverse crossfade – aktif untuk ZOOM-IN dan ZOOM-OUT.
+                lensSwitchProgress = if (lensSwitchProgress < 1.0f) {
+                    (1.0f - lensSwitchProgress).coerceIn(0.0f, 1.0f)
                 } else {
-                    // Ultra lens active (zoom < 1.0f): render ONLY texUltra
-                    // with normalized progression across [0.60, 1.00) so 0.60x = native FOV.
-                    val active = resolveActiveParallax(calibration, focusDiopters)
-                    // Normalized progression across ultrawide zoom range [0.60, 1.00)
-                    val uProgress = ((zoom - MIN_ZOOM) / (1.0f - MIN_ZOOM)).coerceIn(0f, 1f)
-                    // At 0.60x: uProgress=0 -> ultraScale=1.0f (native), offsets=0f
-                    // At 1.00x: uProgress=1 -> full calibrated parallax params
-                    val ultraScaleRatio = 1.0f + (active.scaleRatio - 1.0f) * uProgress
-                    val desiredUltraTotalScale = ultraScaleRatio.coerceAtLeast(1.0f)
-                    val maxSafeShift = (desiredUltraTotalScale - 1.0f).coerceAtLeast(0f)
-                    wideScale = 1.0f
-                    wideOffsetX = 0.0f
-                    wideOffsetY = 0.0f
-                    ultraScale = (desiredUltraTotalScale / ultraIsp).coerceAtLeast(1.0f)
-                    ultraOffsetX = (active.offsetX * uProgress).coerceIn(-maxSafeShift, maxSafeShift)
-                    ultraOffsetY = (active.offsetY * uProgress).coerceIn(-maxSafeShift, maxSafeShift)
+                    0.0f
                 }
-                activeAspectMatrix = if (isWideActive) wideAspectMatrix else ultraAspectMatrix
+                switchingToWide = desiredWideActive
+                lastIsWideActive = desiredWideActive
+                useScalingTransition = true
+                if (glSurfaceView.renderMode != GLSurfaceView.RENDERMODE_CONTINUOUSLY) {
+                    glSurfaceView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                }
             }
+
+            if (lensSwitchProgress < 1.0f) {
+                lensSwitchProgress = (lensSwitchProgress + zoomUpdate.dtSec / LENS_SWITCH_FADE_SEC)
+                    .coerceAtMost(1.0f)
+
+                // Jangan selesaikan crossfade zoom-in selagi renderedZoom
+                // masih < 1.0x. Tahan di 0.999 agar Wide terus ikut
+                // mengecil/membesar bersama zoom, bukan membeku di 1.0.
+                if (switchingToWide && zoom < 1.0f) {
+                    lensSwitchProgress = lensSwitchProgress.coerceAtMost(0.999f)
+                }
+
+                val sFade = lensSwitchProgress * lensSwitchProgress *
+                    (3.0f - 2.0f * lensSwitchProgress)
+                val wideAlpha = if (switchingToWide) sFade else (1.0f - sFade)
+                fadeMix = (1.0f - wideAlpha).coerceIn(0.0f, 1.0f)
+                isCrossFading = lensSwitchProgress < 1.0f
+                fadeAlpha = if (isCrossFading) 1.0f else 0.0f
+            } else {
+                fadeMix = if (lastIsWideActive) 0.0f else 1.0f
+                isCrossFading = false
+                fadeAlpha = 0.0f
+                useScalingTransition = false
+            }
+        }
+
+        ultraMix = fadeMix
+        scaleWideDuringCrossfade = fadeAlpha > 0.5f && useScalingTransition
+        val desiredWideTotalScale: Float
+        val desiredUltraTotalScale: Float
+
+        // Skala/offset Ultra aktif saat zoom < 1.0 atau saat crossfade.
+        if (zoom < 1.0f || ultraMix > 0.001f || scaleWideDuringCrossfade) {
+            val active = resolveActiveParallax(calibration, focusDiopters)
+            val activeOffsetX = active.offsetX
+            val activeOffsetY = active.offsetY
+            val activeScaleRatio = active.scaleRatio
+
+            // 0.60x = sensor ultrawide utuh; 1.00x = menyatu dengan Wide.
+            val uZoom = ((zoom - MIN_ZOOM) / (1.0f - MIN_ZOOM)).coerceIn(0f, 1f)
+            val ultraGlobal = if (zoom > 1.0f) zoom else 1.0f
+            desiredUltraTotalScale = ultraGlobal *
+                (1.0f + (activeScaleRatio - 1.0f) * uZoom)
+
+            val maxSafeShift = (desiredUltraTotalScale - 1.0f).coerceAtLeast(0f)
+            ultraOffsetX = (activeOffsetX * uZoom).coerceIn(-maxSafeShift, maxSafeShift)
+            ultraOffsetY = (activeOffsetY * uZoom).coerceIn(-maxSafeShift, maxSafeShift)
+
+            // Wide mengikuti renderedZoom penuh selama crossfade (bisa < 1.0
+            // sehingga terlihat mengecil/membesar di atas texUltra).
+            desiredWideTotalScale = if (scaleWideDuringCrossfade) {
+                zoom
+            } else {
+                zoom.coerceAtLeast(1.0f)
+            }
+
+            if (scaleWideDuringCrossfade && zoom < 1.05f) {
+                wideOffsetX = ultraOffsetX - (activeOffsetX * zoom)
+                wideOffsetY = ultraOffsetY - (activeOffsetY * zoom)
+            } else {
+                wideOffsetX = 0.0f
+                wideOffsetY = 0.0f
+            }
+        } else {
+            desiredWideTotalScale = zoom
+            wideOffsetX = 0.0f
+            wideOffsetY = 0.0f
+            desiredUltraTotalScale = 1.0f
+            ultraOffsetX = 0.0f
+            ultraOffsetY = 0.0f
+        }
+
+        wideScale = if (scaleWideDuringCrossfade) {
+            // Tanpa floor: Wide boleh < 1.0 selama crossfade agar scaling terlihat.
+            desiredWideTotalScale / wideIsp
+        } else {
+            (desiredWideTotalScale / wideIsp).coerceAtLeast(1.0f)
+        }
+        ultraScale = (desiredUltraTotalScale / ultraIsp).coerceAtLeast(1.0f)
+        activeAspectMatrix = if (ultraMix >= 0.99f) ultraAspectMatrix else wideAspectMatrix
+        } else {
+            // ============================================================
+            // MODE VIDEO: Unified S-curve log-zoom animation (same as Photo),
+            // but lens crossing at 1.0x is a hard-cut (no crossfade, no PiP scaling).
+            // ============================================================
+            
+            val isWideActive = zoom >= 1.0f
+            // Force all lens-transition state to "completed" every frame so
+            // there is never a crossfade or wide-frame scaling overlay in Video.
+            lensSwitchInitialized = true
+            lastIsWideActive = isWideActive
+            lensSwitchProgress = 1.0f
+            switchingToWide = isWideActive
+            useScalingTransition = false
+            fadeAlpha = 0.0f
+            isCrossFading = false
+            fadeMix = if (isWideActive) 0.0f else 1.0f
+            ultraMix = fadeMix
+
+            if (isWideActive) {
+                // Wide lens active (zoom >= 1.0f): render ONLY texWide
+                // at exact renderedZoom scale. Never shrink wide below 1.0f.
+                wideScale = (zoom / wideIsp).coerceAtLeast(1.0f)
+                wideOffsetX = 0.0f
+                wideOffsetY = 0.0f
+                ultraScale = 1.0f
+                ultraOffsetX = 0.0f
+                ultraOffsetY = 0.0f
+            } else {
+                // Ultra lens active (zoom < 1.0f): render ONLY texUltra
+                // with normalized progression across [0.60, 1.00) so 0.60x = native FOV.
+                val active = resolveActiveParallax(calibration, focusDiopters)
+                // Normalized progression across ultrawide zoom range [0.60, 1.00)
+                val uProgress = ((zoom - MIN_ZOOM) / (1.0f - MIN_ZOOM)).coerceIn(0f, 1f)
+                // At 0.60x: uProgress=0 -> ultraScale=1.0f (native), offsets=0f
+                // At 1.00x: uProgress=1 -> full calibrated parallax params
+                val ultraScaleRatio = 1.0f + (active.scaleRatio - 1.0f) * uProgress
+                val desiredUltraTotalScale = ultraScaleRatio.coerceAtLeast(1.0f)
+                val maxSafeShift = (desiredUltraTotalScale - 1.0f).coerceAtLeast(0f)
+                wideScale = 1.0f
+                wideOffsetX = 0.0f
+                wideOffsetY = 0.0f
+                ultraScale = (desiredUltraTotalScale / ultraIsp).coerceAtLeast(1.0f)
+                ultraOffsetX = (active.offsetX * uProgress).coerceIn(-maxSafeShift, maxSafeShift)
+                ultraOffsetY = (active.offsetY * uProgress).coerceIn(-maxSafeShift, maxSafeShift)
+            }
+            activeAspectMatrix = if (isWideActive) wideAspectMatrix else ultraAspectMatrix
         }
 
         // ZOOMANIM trace: log Wide ISP step changes while a zoom transition is active.
@@ -2971,7 +2607,9 @@ class SmoothGlRenderer(
 
         // Compute per-stream EIS matrices AFTER zoom/ISP/scale are resolved so EIS stays
         // 1:1 optically stabilized across the full zoom range (0.6x..5.0x, including > 2.5x).
-        if (isEisEnabled && !isCalibrationMode && !isPhotoMode && hasValidFrameTimestamp) {
+        // Photo Mode: auto-enabled when renderedZoom > 2.0f (with hysteresis).
+        // Video Mode: follows user's isEisEnabled toggle.
+        if (isEffectiveEisActive && !isCalibrationMode && hasValidFrameTimestamp) {
             val timingWide = synchronized(captureTimingLock) {
                 if (frameTsNsWide > 0L) {
                     findCaptureTimingLocked(Camera2Controller.Lens.WIDE, frameTsNsWide)
@@ -2997,7 +2635,9 @@ class SmoothGlRenderer(
 
             val wideVertexZoom = wideScale.coerceAtLeast(1.0f)
             val ultraOpticalScale = (ultraScale * ultraIsp).coerceAtLeast(1.0f)
-            val actionRenderActive = useActionModeRenderPath
+            // In Photo Mode EIS, the zoom headroom (wideScale) provides the stabilization margin.
+            // Avoid stacking EIS_CROP_SCALE on top when wideScale already exceeds it.
+            val isPhotoModeEis = isPhotoMode && isEffectiveEisActive
 
             val inputsChanged =
                 gyroOffsetNs != eisComputedGyroOffsetNs ||
@@ -3006,8 +2646,6 @@ class SmoothGlRenderer(
                     eisRollTestMode != eisComputedRollTestMode ||
                     eisRollSignFlip != eisComputedRollSignFlip ||
                     eisDebugDisableHighPass != eisComputedDisableHighPass ||
-                    actionRenderActive != eisComputedActionModeEnabled ||
-                    actionCropScale != eisComputedActionCropScale ||
                     rsV2Enabled != eisComputedRsV2
 
             if (frameTsNsWide > 0L && (
@@ -3031,7 +2669,8 @@ class SmoothGlRenderer(
                     wideVertexZoom,
                     wideVertexZoom,  // digitalZoom = wideVertexZoom
                     eisDebugWide,
-                    eisRowDebugWide
+                    eisRowDebugWide,
+                    isPhotoModeEis
                 )
                 eisComputedFrameTsWide = frameTsNsWide
                 eisComputedExposureWide = exposureWide
@@ -3049,12 +2688,6 @@ class SmoothGlRenderer(
                     abs(ultraOpticalScale - eisComputedUltraOpticalScale) > 1e-4f
                 )
             ) {
-                // digitalZoom for Ultra: ultraScale in normal mode; max(ultraScale, actionCropScale) in Action Mode
-                val ultraDigitalZoom = if (isActionModeEnabled || actionModePendingExitToWide) {
-                    max(ultraScale, actionCropScale)
-                } else {
-                    ultraScale
-                }
                 lastMidFrameOffsetNsUltra = computeEisForStream(
                     eisMatrixUltra,
                     eisRowMatricesUltra,
@@ -3064,9 +2697,10 @@ class SmoothGlRenderer(
                     false,  // isUltra
                     ultraOpticalScale,
                     1.0f,
-                    ultraDigitalZoom,  // digitalZoom for RS damping
+                    ultraScale,  // digitalZoom for RS damping
                     eisDebugUltra,
-                    eisRowDebugUltra
+                    eisRowDebugUltra,
+                    isPhotoModeEis
                 )
                 eisComputedFrameTsUltra = frameTsNsUltra
                 eisComputedExposureUltra = exposureUltra
@@ -3075,39 +2709,17 @@ class SmoothGlRenderer(
                 eisComputedUltraOpticalScale = ultraOpticalScale
             }
 
-            // Action Mode EIS: dedicated heavy-damping matrices for recording only
-            // Computed when Action Mode is active and we're recording (or about to record)
-            if (isActionModeEnabled && frameTsNsUltra > 0L && (
-                inputsChanged ||
-                    frameTsNsUltra != eisComputedFrameTsUltra ||
-                    exposureUltra != eisComputedExposureUltra ||
-                    skewUltra != eisComputedSkewUltra ||
-                    ultraRsFactor != eisComputedRsFactorUltra ||
-                    abs(ultraOpticalScale - eisComputedUltraOpticalScale) > 1e-4f
-                )
-            ) {
-                computeActionModeEis(
-                    frameTsNsUltra,
-                    exposureUltra,
-                    skewUltra,
-                    ultraOpticalScale,
-                    ultraScale
-                )
-            }
-
             eisComputedGyroOffsetNs = gyroOffsetNs
             eisComputedViewWidth = viewWidth
             eisComputedViewHeight = viewHeight
             eisComputedRollTestMode = eisRollTestMode
             eisComputedRollSignFlip = eisRollSignFlip
             eisComputedDisableHighPass = eisDebugDisableHighPass
-            eisComputedActionModeEnabled = actionRenderActive
-            eisComputedActionCropScale = actionCropScale
             eisComputedRsV2 = rsV2Enabled
         }
 
         // Overlay reads the exact values used for the currently displayed stream.
-        if (isEisEnabled && !isCalibrationMode && !isPhotoMode) {
+        if (isEffectiveEisActive && !isCalibrationMode) {
             val activeEisDebug = if (displayedIsUltra) eisDebugUltra else eisDebugWide
             debugShiftX = activeEisDebug.shiftXAfterClamp
             debugShiftY = activeEisDebug.shiftYAfterClamp
@@ -3130,8 +2742,8 @@ class SmoothGlRenderer(
         val activeEisDebugForStatus = if (displayedIsUltra) eisDebugUltra else eisDebugWide
         val activeEisMatrixForStatus = if (displayedIsUltra) eisMatrixUltra else eisMatrixWide
         eisStatus = when {
-            !isEisEffectivelyEnabled -> 1
-            isPhotoMode || isCalibrationMode -> 4
+            !isEffectiveEisActive -> 1
+            isCalibrationMode -> 4
             !hasValidFrameTimestamp || activeFrameTsNs <= 0L -> 2
             gyroSampleCount < 2 || latestGyroTs <= 0L -> 3
             activeEisDebugForStatus.targetTsNs > latestGyroTs + 20_000_000L -> 5
@@ -3174,8 +2786,7 @@ class SmoothGlRenderer(
             -1L
         }
         val settledNow = settledGenerationNow > 0L
-        if (forceUiZoomNotify ||
-            crossedBoundary ||
+        if (crossedBoundary ||
             (zoomChanged && (nowNs - lastReportedZoomNs >= UI_ZOOM_NOTIFY_INTERVAL_NS)) ||
             settledNow
         ) {
@@ -3259,8 +2870,6 @@ class SmoothGlRenderer(
 
             if (shouldEncode) {
                 lastEncodedRealNs = nowNs
-                // Capture the exact frame timestamp being encoded
-                val encodedFrameTsNs = frameTsNsUltra
                 drawToEncoderSurface(
                     nowNs = nowNs,
                     wideScale = wideScale,
@@ -3271,11 +2880,6 @@ class SmoothGlRenderer(
                     ultraOffsetY = ultraOffsetY,
                     ultraMix = ultraMix
                 )
-                // Record frame timestamp for Action Mode post-stabilization
-                // using the exact frame timestamp that was just encoded
-                if (isActionModeEnabled && isActionModeRecording && encodedFrameTsNs > 0L) {
-                    recordActionModeFrame(encodedFrameTsNs)
-                }
             }
         }
 
@@ -3308,9 +2912,8 @@ class SmoothGlRenderer(
             val lens = if (displayedIsUltra) Camera2Controller.Lens.ULTRAWIDE else Camera2Controller.Lens.WIDE
             val frameTsNs = if (displayedIsUltra) frameTsNsUltra else frameTsNsWide
             val perspState = if (displayedIsUltra) perspUltra else perspWide
-            val usePerspLog = isEisEffectivelyEnabled && !isActionModeEnabled &&
-                !actionModePendingExitToWide && !isCalibrationMode &&
-                rsV2Enabled && perspState.valid
+            val usePerspLog = isEisEffectivelyEnabled &&
+                !isCalibrationMode && rsV2Enabled && perspState.valid
             val guardScaleKLog = if (usePerspLog) perspState.guardScaleK else eisDebug.guardScaleK
             val perspCenterErrLog = if (usePerspLog) perspState.centerErrNdc else 0f
             val perspCornerExtraLog = if (usePerspLog) perspState.cornerExtraNdc else 0f
@@ -3377,7 +2980,6 @@ class SmoothGlRenderer(
         // so return to power-saving WHEN_DIRTY once all motion has truly finished.
         if (!isAnimating && !isPresetAnimationActive && !zoomDragActive &&
             lensSwitchProgress >= 1.0f &&
-            !actionModePendingEnter && !actionModePendingExitToWide &&
             glSurfaceView.renderMode == GLSurfaceView.RENDERMODE_CONTINUOUSLY
         ) {
             glSurfaceView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
@@ -3608,7 +3210,6 @@ class SmoothGlRenderer(
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
             // Unified rendering path - EIS is now handled inside drawUnifiedQuad
-            // In Action Mode, use dedicated Action Mode EIS matrices for recording
             drawUnifiedQuad(
                 mvpMatrix = finalEncoderMvpMatrix,
                 wideScale = wideScale,
@@ -3617,8 +3218,7 @@ class SmoothGlRenderer(
                 ultraScale = ultraScale,
                 ultraOffsetX = ultraOffsetX,
                 ultraOffsetY = ultraOffsetY,
-                ultraMix = ultraMix,
-                useActionEis = isActionModeEnabled
+                ultraMix = ultraMix
             )
 
             // Smooth monotonic PTS pacing gently steered toward wall clock to prevent 100ms drift snaps
@@ -3742,8 +3342,6 @@ class SmoothGlRenderer(
         eisComputedWideOpticalScale = Float.NaN
         eisComputedWideVertexZoom = Float.NaN
         eisComputedUltraOpticalScale = Float.NaN
-        eisComputedActionModeEnabled = false
-        eisComputedActionCropScale = Float.NaN
         eisComputedRsV2 = rsV2Enabled
         eisDebugWide.targetTsNs = 0L
         eisDebugWide.shiftXBeforeClamp = 0f
@@ -3763,19 +3361,6 @@ class SmoothGlRenderer(
         eisDebugUltra.corrPitch = 0f
         eisDebugUltra.corrYaw = 0f
         eisDebugUltra.corrRoll = 0f
-        actionEisRowDebugUltra.targetTsNs = 0L
-        actionEisRowDebugUltra.shiftXBeforeClamp = 0f
-        actionEisRowDebugUltra.shiftYBeforeClamp = 0f
-        actionEisRowDebugUltra.shiftXAfterClamp = 0f
-        actionEisRowDebugUltra.shiftYAfterClamp = 0f
-        actionEisRowDebugUltra.rollDeg = 0f
-        actionEisRowDebugUltra.corrPitch = 0f
-        actionEisRowDebugUltra.corrYaw = 0f
-        actionEisRowDebugUltra.corrRoll = 0f
-        // Reset velocity envelope state
-        velEnvPitch = 0f
-        velEnvYaw = 0f
-        velEnvRoll = 0f
     }
 
     // Compute EIS matrix for a specific stream (Wide or Ultra).
@@ -3834,7 +3419,8 @@ class SmoothGlRenderer(
         postEisVertexZoom: Float,
         digitalZoom: Float,  // Effective digital zoom for RS damping (>= 1.0f)
         debug: EisFrameDebug,
-        rowDebug: EisFrameDebug
+        rowDebug: EisFrameDebug,
+        isPhotoModeEis: Boolean = false
     ): Long {
         val perspState = if (isWide) perspWide else perspUltra
         perspState.valid = false
@@ -3844,8 +3430,7 @@ class SmoothGlRenderer(
             resetEisDebug(debug)
             return 0L
         }
-        val capturePersp = !isActionModeEnabled && !actionModePendingExitToWide &&
-            !isCalibrationMode && isEisEffectivelyEnabled && rsV2Enabled
+        val capturePersp = !isCalibrationMode && isEisEffectivelyEnabled && rsV2Enabled
 
         // Base lookup = frame timestamp + half the exposure + half the readout skew,
         // i.e. the temporal centre of the exposure window.
@@ -3895,7 +3480,8 @@ class SmoothGlRenderer(
             postEisVertexZoom = postEisVertexZoom,
             debug = debug,
             targetTimeNs = midFrameTimestampNs,
-            clampMarginFactor = 0.85f  // 15% margin for RS strips
+            clampMarginFactor = 0.85f,  // 15% margin for RS strips
+            isPhotoModeEis = isPhotoModeEis
         )
         debug.effectiveFcYaw = centerFcYaw
         debug.effectiveFcPitch = centerFcPitch
@@ -3904,18 +3490,15 @@ class SmoothGlRenderer(
         // --- 2. Per-strip rolling-shutter compensation ---
         val rsFactorBase = if (isWide) wideRsFactor else ultraRsFactor
 
-        // Additional damping in Action Mode when crop > 1.25x (20mm+ equivalent)
-        val actionModeDamp = if (isActionModeEnabled && !isWide && actionCropScale > 1.25f) {
-            1.0f / actionCropScale.pow(0.5f)
-        } else 1.0f
-
-        // Pre-compute crop scale and half-FOVs for RS clamping
-        val cropScale = if (isWide) {
-            EIS_CROP_SCALE_WIDE
-        } else if (isActionModeEnabled || actionModePendingExitToWide) {
-            actionCropScale
+        // Pre-compute effective crop scale for RS clamping.
+        // In Photo Mode EIS, the zoom headroom (postEisVertexZoom) provides the stabilization margin.
+        // Use max(EIS_CROP_SCALE, postEisVertexZoom) as the effective crop scale to avoid stacking
+        // an extra crop on top of the zoom when the zoom already exceeds the minimum EIS margin.
+        val baseCropScale = if (isWide) EIS_CROP_SCALE_WIDE else EIS_CROP_SCALE_ULTRA
+        val effectiveCropScale = if (isPhotoModeEis) {
+            maxOf(baseCropScale, postEisVertexZoom)
         } else {
-            EIS_CROP_SCALE_ULTRA
+            baseCropScale
         }
         val effectiveOpticalScale = opticalScaleInTexture.coerceAtLeast(1.0f)
 
@@ -3930,7 +3513,7 @@ class SmoothGlRenderer(
 
         if (rsV2Enabled) {
             // RS v2: 24 strips, direct rawIntegratedAtSmoothed(t_i) - A_c, uniform per-axis k scaling, no zoomDamp
-            val effectiveRsFactor = rsFactorBase * actionModeDamp
+            val effectiveRsFactor = rsFactorBase
             val rowStrips = EIS_ROW_STRIPS
             val rowMatrixCount = EIS_ROW_MATRIX_COUNT
 
@@ -3952,8 +3535,8 @@ class SmoothGlRenderer(
                 if (absY > maxAbsDYaw) maxAbsDYaw = absY
             }
 
-            val maxDYaw = (RS_BUDGET * tan(halfFovX) / (cropScale * effectiveOpticalScale)).toFloat()
-            val maxDPitch = (RS_BUDGET * tan(halfFovY) / (cropScale * effectiveOpticalScale)).toFloat()
+            val maxDYaw = (RS_BUDGET * tan(halfFovX) / (effectiveCropScale * effectiveOpticalScale)).toFloat()
+            val maxDPitch = (RS_BUDGET * tan(halfFovY) / (effectiveCropScale * effectiveOpticalScale)).toFloat()
             val kPitch = if (maxAbsDPitch > 1e-9f) min(1.0f, maxDPitch / maxAbsDPitch) else 1.0f
             val kYaw = if (maxAbsDYaw > 1e-9f) min(1.0f, maxDYaw / maxAbsDYaw) else 1.0f
             debug.rsKPitch = kPitch
@@ -3977,7 +3560,8 @@ class SmoothGlRenderer(
                     targetTimeNs = rsRowTsBuf[i],
                     clampMarginFactor = 1.0f,
                     perspState = if (capturePersp) perspState else null,
-                    perspRowIndex = i
+                    perspRowIndex = i,
+                    isPhotoModeEis = isPhotoModeEis
                 )
             }
             if (capturePersp) {
@@ -3986,7 +3570,7 @@ class SmoothGlRenderer(
         } else {
             // Legacy RS (RS v2 OFF): exact previous behavior (10 strips, zoomDamp, omega tanh, per-strip coerceIn)
             val zoomDamp = 1.0f / digitalZoom.coerceAtLeast(1.0f).pow(0.75f)
-            val effectiveRsFactor = rsFactorBase * zoomDamp * actionModeDamp
+            val effectiveRsFactor = rsFactorBase * zoomDamp
 
             val omegaWindowNs = 8_000_000L
             val rawBefore = FloatArray(3)
@@ -4003,8 +3587,8 @@ class SmoothGlRenderer(
             val effectiveSkewSec = (skewNs * 1e-9f) * effectiveRsFactor
 
             val maxRsShift = 0.035f
-            val maxDYaw = (maxRsShift * tan(halfFovX) / (cropScale * effectiveOpticalScale)).toFloat()
-            val maxDPitch = (maxRsShift * tan(halfFovY) / (cropScale * effectiveOpticalScale)).toFloat()
+            val maxDYaw = (maxRsShift * tan(halfFovX) / (effectiveCropScale * effectiveOpticalScale)).toFloat()
+            val maxDPitch = (maxRsShift * tan(halfFovY) / (effectiveCropScale * effectiveOpticalScale)).toFloat()
             debug.rsKPitch = 1f
             debug.rsKYaw = 1f
 
@@ -4038,238 +3622,12 @@ class SmoothGlRenderer(
                     postEisVertexZoom = postEisVertexZoom,
                     debug = rowDebug,
                     targetTimeNs = rowTimestampNs,
-                    clampMarginFactor = 1.0f
+                    clampMarginFactor = 1.0f,
+                    isPhotoModeEis = isPhotoModeEis
                 )
             }
         }
         return midFrameOffsetNs
-    }
-
-    /**
-     * Computes dedicated Action Mode EIS matrices for recording.
-     * Uses heavy-damping 3-axis pure-gyroscope high-pass with:
-     * - Pitch/Yaw: fcMin=0.16 Hz, fcMax=1.15 Hz (opens only during fast pans > 25°/s)
-     * - Roll: fc=0.14 Hz (damps walking sway without horizon lock)
-     * - Linear RS shear only (dRollRs=0f) using 14.5 ms Ultrawide 1080p readout
-     * - 4-corner black-edge safety via tanh soft-knee + blackEdgeGuardScale (max |u|,|v| <= 0.985f)
-     * - Preview shows static 1.3x crop; stabilization only applied to encoder stream
-     */
-    private fun computeActionModeEis(
-        frameTsNs: Long,
-        exposureNs: Long,
-        skewNs: Long,
-        opticalScaleInTexture: Float,
-        ultraScale: Float
-    ) {
-        if (frameTsNs == 0L) {
-            Matrix.setIdentityM(actionEisMatrixUltra, 0)
-            for (row in actionEisRowMatricesUltra) Matrix.setIdentityM(row, 0)
-            resetEisDebug(actionEisRowDebugUltra)
-            return
-        }
-
-        // Base lookup = frame timestamp + half the exposure + half the readout skew
-        val midFrameOffsetNs = (exposureNs + skewNs) / 2L
-        val midFrameTimestampNs = (frameTsNs + midFrameOffsetNs + gyroOffsetNs).coerceAtLeast(0L)
-
-        // --- 1. Center pose: Action Mode dedicated high-pass with stronger damping ---
-        val rollTestMode = eisRollTestMode
-        val isRollTest = rollTestMode != RollTestMode.OFF
-
-        var centerPitchRad: Float
-        var centerYawRad: Float
-        var centerRollRad: Float
-        if (isRollTest) {
-            centerPitchRad = 0f
-            centerYawRad = 0f
-            centerRollRad = 0f
-        } else {
-            // Use dedicated Action Mode high-pass filter with fcMin=0.16, fcMax=1.15
-            correctionAtActionMode(midFrameTimestampNs, lastCorr, true)
-            centerPitchRad = lastCorr[0]
-            centerYawRad = lastCorr[1]
-            centerRollRad = lastCorr[2]
-        }
-
-        // Raw integrated angles at center for RS delta reference (smoothed ~12 ms boxcar)
-        val centerRaw = FloatArray(3)
-        rawIntegratedAtSmoothed(midFrameTimestampNs, centerRaw)
-
-        // Build center matrix with 15% safety margin
-        buildActionEisMatrixFromPose(
-            eisMatrix = actionEisMatrixUltra,
-            pitchRad = centerPitchRad,
-            yawRad = centerYawRad,
-            rollRad = centerRollRad,
-            centerRawPitch = centerRaw[0],
-            centerRawYaw = centerRaw[1],
-            centerRawRoll = centerRaw[2],
-            opticalScaleInTexture = opticalScaleInTexture,
-            postEisVertexZoom = 1.0f,  // outer zoom locked to 1.0f in Action Mode
-            debug = actionEisRowDebugUltra,
-            targetTimeNs = midFrameTimestampNs,
-            clampMarginFactor = 0.85f
-        )
-
-        // --- 2. Per-strip: continuous linear rolling-shutter shear from frame-wide angular velocity ---
-        // Use fixed 1.3x crop scale for Action Mode
-        val cropScale = ACTION_MODE_CROP_SCALE
-        val effectiveOpticalScale = opticalScaleInTexture.coerceAtLeast(1.0f)
-        val effectiveSkewSec = (skewNs * 1e-9f) * (ultraRsFactor * (1.0f / cropScale.coerceAtLeast(1.0f).pow(0.75f)))
-
-        // Compute frame-wide smoothed angular velocity over symmetric 16 ms window
-        val omegaWindowNs = 8_000_000L
-        val rawBefore = FloatArray(3)
-        val rawAfter = FloatArray(3)
-        rawIntegratedAtSmoothed(midFrameTimestampNs - omegaWindowNs, rawBefore)
-        rawIntegratedAtSmoothed(midFrameTimestampNs + omegaWindowNs, rawAfter)
-        val omegaPitch = (rawAfter[0] - rawBefore[0]) / 0.016f  // rad/s
-        val omegaYaw = (rawAfter[1] - rawBefore[1]) / 0.016f    // rad/s
-
-        // Smooth clamp omega to ±3.5 rad/s (~200 deg/s) using tanh
-        val omegaLimit = 3.5f
-        val clampedOmegaPitch = omegaLimit * tanh(omegaPitch / omegaLimit)
-        val clampedOmegaYaw = omegaLimit * tanh(omegaYaw / omegaLimit)
-
-        // Lens half-FOVs for Ultrawide in portrait
-        val halfFovX = ULTRA_HALF_FOV_SHORT_RAD
-        val halfFovY = ULTRA_HALF_FOV_LONG_RAD
-
-        // Max per-axis RS shift in NDC for safety guard (3.5% half-screen)
-        val maxRsShift = 0.035f
-        val maxDYaw = (maxRsShift * tan(halfFovX) / (cropScale * effectiveOpticalScale)).toFloat()
-        val maxDPitch = (maxRsShift * tan(halfFovY) / (cropScale * effectiveOpticalScale)).toFloat()
-
-        val totalCorr = FloatArray(3)
-
-        // Build continuous shear at each of the 11 strip boundaries (k = 0..10)
-        for (i in 0 until EIS_ROW_MATRIX_COUNT) {
-            val fraction = -0.5f + i.toFloat() / EIS_ROW_STRIPS.toFloat()
-
-            // Continuous linear shear: dAngle = omega * (fraction * effectiveSkewSec)
-            val dPitch = (clampedOmegaPitch * fraction * effectiveSkewSec).coerceIn(-maxDPitch, maxDPitch)
-            val dYaw = (clampedOmegaYaw * fraction * effectiveSkewSec).coerceIn(-maxDYaw, maxDYaw)
-            val dRoll = 0f  // HARD-SET: remove per-strip roll rotation
-
-            // Total correction = center (filtered) + continuous RS shear
-            totalCorr[0] = centerPitchRad + dPitch
-            totalCorr[1] = centerYawRad + dYaw
-            totalCorr[2] = centerRollRad + dRoll
-
-            // Boundary timestamp for debug
-            val offsetNs = (fraction.toDouble() * skewNs.toDouble() * ultraRsFactor.toDouble()).toLong()
-            val rowTimestampNs = (midFrameTimestampNs + offsetNs).coerceAtLeast(0L)
-
-            // Build strip matrix with full margin
-            buildActionEisMatrixFromPose(
-                eisMatrix = actionEisRowMatricesUltra[i],
-                pitchRad = totalCorr[0],
-                yawRad = totalCorr[1],
-                rollRad = totalCorr[2],
-                centerRawPitch = centerRaw[0] + dPitch,
-                centerRawYaw = centerRaw[1] + dYaw,
-                centerRawRoll = centerRaw[2],
-                opticalScaleInTexture = opticalScaleInTexture,
-                postEisVertexZoom = 1.0f,
-                debug = actionEisRowDebugUltra,
-                targetTimeNs = rowTimestampNs,
-                clampMarginFactor = 1.0f
-            )
-        }
-    }
-
-    /**
-     * Builds an EIS matrix for Action Mode recording with 4-corner black-edge safety.
-     * Uses tanh soft-knee compression and blackEdgeGuardScale to enforce max(|u|,|v|) <= 0.985f.
-     */
-    private fun buildActionEisMatrixFromPose(
-        eisMatrix: FloatArray,
-        pitchRad: Float,
-        yawRad: Float,
-        rollRad: Float,
-        centerRawPitch: Float,
-        centerRawYaw: Float,
-        centerRawRoll: Float,
-        opticalScaleInTexture: Float,
-        postEisVertexZoom: Float,
-        debug: EisFrameDebug,
-        targetTimeNs: Long,
-        clampMarginFactor: Float
-    ) {
-        val rollTestMode = eisRollTestMode
-        val isRollTest = rollTestMode != RollTestMode.OFF
-
-        // Action Mode: fixed 1.3x crop from 16mm Ultrawide
-        val cropScale = ACTION_MODE_CROP_SCALE
-        val effectiveVertexZoom = postEisVertexZoom.coerceAtLeast(1.0f)
-        val effectiveOpticalScale = opticalScaleInTexture.coerceAtLeast(1.0f)
-        val maxNdcShift = ((cropScale - (1.0f / effectiveVertexZoom)).coerceAtLeast(0f)) * clampMarginFactor
-
-        // Ultrawide half-FOVs for portrait (display is 9:16)
-        val halfFovX = ULTRA_HALF_FOV_SHORT_RAD
-        val halfFovY = ULTRA_HALF_FOV_LONG_RAD
-
-        // 1:1 optical projection in texture crop space
-        val shiftXBeforeClamp = if (isRollTest) {
-            0f
-        } else {
-            (-cropScale * effectiveOpticalScale * tan(yawRad) / tan(halfFovX)).toFloat()
-        }
-        val shiftYBeforeClamp = if (isRollTest) {
-            0f
-        } else {
-            (cropScale * effectiveOpticalScale * tan(pitchRad) / tan(halfFovY)).toFloat()
-        }
-        var tx = shiftXBeforeClamp.coerceIn(-maxNdcShift, maxNdcShift)
-        var ty = shiftYBeforeClamp.coerceIn(-maxNdcShift, maxNdcShift)
-
-        // Roll limit: pure gyro high-pass at ACTION_ROLL_FC_HZ, apply roll sign flip
-        val rollLimitRad = ACTION_ROLL_FC_HZ * 10f  // ~0.14 rad/s equivalent limit
-        val rawRollDeg = if (isRollTest) {
-            rollTestMode.fixedRollDeg
-        } else {
-            val rollClamped = rollRad.coerceIn(-rollLimitRad, rollLimitRad)
-            Math.toDegrees((-rollClamped).toDouble()).toFloat()
-        }
-        val rollDeg = if (eisRollSignFlip) -rawRollDeg else rawRollDeg
-
-        // Action Mode black-edge guard: tanh soft-knee + blackEdgeGuardScale
-        // Enforces max(|u|, |v|) <= ACTION_BLACK_EDGE_MARGIN (0.985f)
-        var guardScaleK = 1f
-        val theta = Math.toRadians(rollDeg.toDouble()).toFloat()
-        guardScaleK = blackEdgeGuardScale(
-            thetaRad = theta,
-            tx = tx * effectiveVertexZoom,
-            ty = ty * effectiveVertexZoom,
-            crop = cropScale * effectiveVertexZoom
-        )
-        tx *= guardScaleK
-        ty *= guardScaleK
-
-        Matrix.setIdentityM(eisMatrix, 0)
-
-        // T * S⁻¹ * R * S * Crop
-        Matrix.translateM(eisMatrix, 0, tx, ty, 0f)
-        val aspect = viewWidth.toFloat() / viewHeight.coerceAtLeast(1).toFloat()
-        Matrix.scaleM(eisMatrix, 0, 1f / aspect, 1f, 1f)
-        Matrix.rotateM(eisMatrix, 0, rollDeg, 0f, 0f, 1f)
-        Matrix.scaleM(eisMatrix, 0, aspect, 1f, 1f)
-        Matrix.scaleM(eisMatrix, 0, cropScale, cropScale, 1f)
-
-        // Log exactly what was used to build eisMatrix
-        debug.targetTsNs = targetTimeNs
-        debug.shiftXBeforeClamp = shiftXBeforeClamp
-        debug.shiftYBeforeClamp = shiftYBeforeClamp
-        debug.shiftXAfterClamp = tx
-        debug.shiftYAfterClamp = ty
-        debug.rollDeg = rollDeg
-        debug.corrPitch = pitchRad
-        debug.corrYaw = yawRad
-        debug.corrRoll = rollRad
-        debug.outYaw = yawRad
-        debug.outPitch = pitchRad
-        debug.outRoll = rollRad
-        debug.guardScaleK = guardScaleK
     }
 
     /**
@@ -4293,21 +3651,25 @@ class SmoothGlRenderer(
         targetTimeNs: Long,
         clampMarginFactor: Float,
         perspState: PerspectiveMeshState? = null,
-        perspRowIndex: Int = 0
+        perspRowIndex: Int = 0,
+        isPhotoModeEis: Boolean = false
     ) {
         val rollTestMode = eisRollTestMode
         val isRollTest = rollTestMode != RollTestMode.OFF
 
-        // Select crop scale based on lens
-        // In Action Mode, use actionCropScale for Ultrawide (up to 1.75x for 28mm equivalent)
-        val cropScale = if (isWide) {
-            EIS_CROP_SCALE_WIDE
-        } else if (isActionModeEnabled || actionModePendingExitToWide) {
-            actionCropScale  // 1.05f..1.75f (16mm..28mm equivalent)
-        } else {
-            EIS_CROP_SCALE_ULTRA
-        }
+        // Select crop scale based on lens.
+        // Video Mode: fixed EIS_CROP_SCALE (extra crop stacked on top of zoom).
+        // Photo Mode EIS: reuse the zoom headroom (effectiveVertexZoom) as the
+        // stabilization margin; only add the minimum extra crop when the zoom
+        // headroom is below the required margin. Total magnification is then
+        // max(vertexZoom, requiredMargin) instead of vertexZoom * requiredMargin.
+        val baseCropScale = if (isWide) EIS_CROP_SCALE_WIDE else EIS_CROP_SCALE_ULTRA
         val effectiveVertexZoom = postEisVertexZoom.coerceAtLeast(1.0f)
+        val cropScale = if (isPhotoModeEis) {
+            maxOf(1.0f, baseCropScale / effectiveVertexZoom)
+        } else {
+            baseCropScale
+        }
         val effectiveOpticalScale = opticalScaleInTexture.coerceAtLeast(1.0f)
         val maxNdcShift = ((cropScale - (1.0f / effectiveVertexZoom)).coerceAtLeast(0f)) * clampMarginFactor
 
@@ -4337,38 +3699,20 @@ class SmoothGlRenderer(
         var ty = shiftYBeforeClamp.coerceIn(-maxNdcShift, maxNdcShift)
 
         // Roll limit and sign.
-        // Normal Video Mode gets a dedicated, wider per-lens headroom. Action Mode
-        // keeps its exact previous LIMITER_V2_ROLL_L path (zero behavioral change).
-        val isNormalVideoMode = !isActionModeEnabled
+        // Normal Video Mode gets a dedicated, wider per-lens headroom.
         val normalRollMaxRad = if (isWide) NORMAL_MAX_ROLL_WIDE_RAD else NORMAL_MAX_ROLL_ULTRA_RAD
-        val maxNormalRollRad = if (isActionModeEnabled) {
-            0.0f  // Action Mode uses its own roll limiting in buildActionEisMatrixFromPose
-        } else {
-            normalRollMaxRad
-        }
 
         val rollLimitRad = if (isRollTest) {
             Math.toRadians(rollTestMode.fixedRollDeg.toDouble()).toFloat()
-        } else if (isNormalVideoMode) {
-            normalRollMaxRad
         } else {
-            LIMITER_V2_ROLL_L
+            normalRollMaxRad
         }
 
         val rollRadClamped: Float = if (isRollTest) {
             Math.toRadians(rollTestMode.fixedRollDeg.toDouble()).toFloat()
-        } else if (isNormalVideoMode) {
+        } else {
             // Smooth saturating knee over the last 20% toward the hard roll limit.
             softKneeSymmetric(rollRad, rollLimitRad, NORMAL_ROLL_KNEE_FRACTION)
-        } else {
-            // Exact previous Action Mode path: clamp to LIMITER_V2_ROLL_L, then
-            // apply the existing tanh soft-knee.
-            val rollKnee = 0.70f * maxNormalRollRad
-            val rollClamped = rollRad.coerceIn(-rollLimitRad, rollLimitRad)
-            if (abs(rollClamped) <= rollKnee) rollClamped else {
-                val sign = if (rollClamped >= 0) 1.0f else -1.0f
-                (sign * (rollKnee + tanh(abs(rollClamped) - rollKnee))).toFloat()
-            }
         }
 
         val rawRollDeg = if (isRollTest) {
@@ -4459,17 +3803,10 @@ class SmoothGlRenderer(
         }
 
         // Select crop scale based on lens
-        // In Action Mode, use actionCropScale for Ultrawide (up to 1.75x for 28mm equivalent)
-        val cropScale = if (isWide) {
-            EIS_CROP_SCALE_WIDE
-        } else if (isActionModeEnabled) {
-            actionCropScale  // 1.05f..1.75f (16mm..28mm equivalent)
-        } else {
-            EIS_CROP_SCALE_ULTRA
-        }
+        val cropScale = if (isWide) EIS_CROP_SCALE_WIDE else EIS_CROP_SCALE_ULTRA
         // Matrix is T * … * Crop, so the visible screen maps to texture as
         // x_tex = (x_clip - tx) / cropScale. Keeping the full screen inside the
-        // frame therefore requires |tx|, |ty| <= cropScale - 1 (0.30 wide, 0.20 ultra, up to 0.75 in Action Mode).
+        // frame therefore requires |tx|, |ty| <= cropScale - 1 (0.30 wide, 0.20 ultra).
         val maxNdcShift = cropScale - 1.0f
 
         // Lens half-FOVs by orientation for 1:1 optical projection gain
@@ -4755,98 +4092,6 @@ class SmoothGlRenderer(
         lastLookupFcPitch = ringFcPitch[idx1] + (ringFcPitch[idx2] - ringFcPitch[idx1]) * t
         lastLookupFcYaw = ringFcYaw[idx1] + (ringFcYaw[idx2] - ringFcYaw[idx1]) * t
         lastLookupFcRoll = ringFcRoll[idx1] + (ringFcRoll[idx2] - ringFcRoll[idx1]) * t
-    }
-
-    /**
-     * Action Mode dedicated high-pass filter with heavy damping:
-     * - Pitch & Yaw: fcMin = 0.16 Hz, fcMax = 1.15 Hz (opens only during fast pans > 25°/s)
-     * - Roll: fc = 0.14 Hz (damps walking sway without horizon lock or drift)
-     * Uses velocity-adaptive cutoff with 50 ms envelope, tanh smooth clamping.
-     * Reads from gyroCorr ring (which stores Limiter v2 soft-knee outputs when v2 is ON,
-     * or raw high-pass when v2 is OFF) and interpolates at target timestamp.
-     */
-    private fun correctionAtActionMode(targetTimeNs: Long, out: FloatArray, allowGyroWait: Boolean = true) {
-        val head = gyroHead
-        if (head < 0) {
-            out[0] = 0f; out[1] = 0f; out[2] = 0f
-            return
-        }
-
-        val sampleCount = gyroSampleCount
-        if (sampleCount < 2) {
-            out[0] = 0f; out[1] = 0f; out[2] = 0f
-            return
-        }
-
-        val searchCount = minOf(sampleCount, GYRO_RING_SIZE)
-        
-        // If targetTs is slightly ahead of latest gyro sample (≤6ms), spin-wait up to 5ms
-        val MAX_AHEAD_NS = 6_000_000L
-        val MAX_WAIT_NS = 5_000_000L
-        var newestTs = 0L
-        for (i in 0 until searchCount) {
-            val idx = (head - i + GYRO_RING_SIZE) % GYRO_RING_SIZE
-            val ts = gyroTs[idx]
-            if (ts != 0L && ts > newestTs) newestTs = ts
-        }
-        if (allowGyroWait && targetTimeNs > newestTs && targetTimeNs - newestTs <= MAX_AHEAD_NS) {
-            val waitStartNs = System.nanoTime()
-            while (targetTimeNs > latestGyroTimestampNs && System.nanoTime() - waitStartNs < MAX_WAIT_NS) {
-                Thread.yield()
-            }
-        }
-
-        // Search for two samples bracketing targetTimeNs
-        var idx1 = -1
-        var idx2 = -1
-        for (i in 0 until searchCount) {
-            val idx = (head - i + GYRO_RING_SIZE) % GYRO_RING_SIZE
-            val ts = gyroTs[idx]
-            if (ts == 0L) continue
-            if (ts <= targetTimeNs) {
-                idx2 = idx
-                for (j in (i + 1) until searchCount) {
-                    val jdx = (head - j + GYRO_RING_SIZE) % GYRO_RING_SIZE
-                    if (gyroTs[jdx] != 0L) { idx1 = jdx; break }
-                }
-                if (idx1 == -1) idx1 = idx2
-                break
-            }
-        }
-
-        // Fallback: target before all samples → use oldest two
-        if (idx2 == -1) {
-            var oldest = -1
-            var secondOldest = -1
-            for (i in (searchCount - 1) downTo 0) {
-                val idx = (head - i + GYRO_RING_SIZE) % GYRO_RING_SIZE
-                if (gyroTs[idx] != 0L) {
-                    if (oldest == -1) oldest = idx
-                    else if (secondOldest == -1) { secondOldest = idx; break }
-                }
-            }
-            idx2 = oldest
-            idx1 = if (secondOldest != -1) secondOldest else oldest
-        }
-        if (idx1 == -1) idx1 = idx2
-
-        val ts1 = gyroTs[idx1]
-        val ts2 = gyroTs[idx2]
-        if (ts2 == ts1 || ts1 == 0L || ts2 == 0L) {
-            out[0] = 0f; out[1] = 0f; out[2] = 0f
-            return
-        }
-
-        val t = ((targetTimeNs - ts1).toFloat() / (ts2 - ts1).toFloat()).coerceIn(0f, 1f)
-
-        // Interpolate the high-pass correction from the ring buffer
-        // Note: gyroCorr already contains Limiter v2 soft-knee outputs when v2 is ON
-        out[0] = gyroCorr[idx1 * 3] + (gyroCorr[idx2 * 3] - gyroCorr[idx1 * 3]) * t
-        out[1] = gyroCorr[idx1 * 3 + 1] + (gyroCorr[idx2 * 3 + 1] - gyroCorr[idx1 * 3 + 1]) * t
-        out[2] = gyroCorr[idx1 * 3 + 2] + (gyroCorr[idx2 * 3 + 2] - gyroCorr[idx1 * 3 + 2]) * t
-        
-        // The actual fc adaptation happens in onGyroData where gyroCorr is computed
-        // with ACTION_FC_MIN_HZ, ACTION_FC_MAX_HZ for pitch/yaw and ACTION_ROLL_FC_HZ for roll
     }
 
     /**
@@ -5326,8 +4571,7 @@ class SmoothGlRenderer(
         ultraScale: Float,
         ultraOffsetX: Float,
         ultraOffsetY: Float,
-        ultraMix: Float,
-        useActionEis: Boolean = false
+        ultraMix: Float
     ) {
         GLES20.glUseProgram(programId)
 
@@ -5343,9 +4587,7 @@ class SmoothGlRenderer(
         GLES20.glUniformMatrix4fv(uUltraTexMatrixHandle, 1, false, stMatrixUltra, 0)
 
         val wideAlpha = (1.0f - ultraMix).coerceIn(0.0f, 1.0f)
-        val normalPerspAllowed = isEisEffectivelyEnabled && !isActionModeEnabled &&
-            !actionModePendingExitToWide && !isCalibrationMode &&
-            rsV2Enabled
+        val normalPerspAllowed = isEisEffectivelyEnabled && !isCalibrationMode && rsV2Enabled
         val normalRowStrips = if (rsV2Enabled) EIS_ROW_STRIPS else LEGACY_EIS_ROW_STRIPS
         val normalRowMatrixCount = normalRowStrips + 1
         val normalRowVertexCount = normalRowMatrixCount * 2
@@ -5354,10 +4596,7 @@ class SmoothGlRenderer(
 
         // Pass 1: Render full-screen texUltra base layer when visible
         if (ultraMix > 0.001f) {
-            // In Action Mode recording: use dedicated Action Mode EIS matrices
-            // In Action Mode preview: use identity (unstabilized 1.3x crop)
-            // In Normal Mode: per-vertex perspective-correct EIS mesh
-            val useActionRows = useActionEis && isActionModeEnabled
+            // Normal Mode: per-vertex perspective-correct EIS mesh
             val usePerspUltra = normalPerspAllowed && perspUltra.valid
             var ultraDrawMode = GLES20.GL_TRIANGLE_STRIP
             var ultraDrawCount: Int
@@ -5367,31 +4606,17 @@ class SmoothGlRenderer(
                 ultraDrawMode = GLES20.GL_TRIANGLES
                 ultraDrawCount = EIS_MESH_VERTEX_COUNT
             } else {
-                val ultraRowStrips = if (useActionRows) EIS_ROW_STRIPS else normalRowStrips
-                val ultraRowMatrixCount = ultraRowStrips + 1
+                val ultraRowMatrixCount = normalRowStrips + 1
                 ultraDrawCount = ultraRowMatrixCount * 2
-                val ultraRows = when {
-                    useActionRows -> actionEisRowMatricesUltra
-                    isActionModeEnabled && !useActionEis -> eisRowIdentity  // Preview: unstabilized
-                    isEisEffectivelyEnabled -> eisRowMatricesUltra
-                    else -> eisRowIdentity
-                }
-                buildRowMesh(relRotationUltra, ultraRowStrips)
+                val ultraRows = if (isEisEffectivelyEnabled) eisRowMatricesUltra else eisRowIdentity
+                buildRowMesh(relRotationUltra, normalRowStrips)
                 buildRowTransformedVertices(mvpMatrix, ultraRows, ultraRowMatrixCount)
                 bindMeshAttributes()
             }
 
             GLES20.glDisable(GLES20.GL_BLEND)
             GLES20.glUniform1i(uRenderModeHandle, 0)
-            // In Action Mode preview: use 1.3x static crop (unstabilized)
-            // In Action Mode encoder: use 1.0x (full sensor, EIS applies 1.3x crop + stabilization)
-            // In Normal Mode: use computed ultraScale
-            val effectiveUltraScale = if (isActionModeEnabled && !useActionEis) {
-                ACTION_MODE_CROP_SCALE  // 1.30f static crop for preview
-            } else {
-                ultraScale
-            }
-            GLES20.glUniform1f(uUltraScaleHandle, effectiveUltraScale)
+            GLES20.glUniform1f(uUltraScaleHandle, ultraScale)
             GLES20.glUniform2f(uUltraOffsetHandle, ultraOffsetX, ultraOffsetY)
             GLES20.glUniform1f(uWideAlphaHandle, 1.0f)
             GLES20.glUniform1f(uEdgeFeatherHandle, 0.0f)
@@ -5625,8 +4850,6 @@ class SmoothGlRenderer(
         const val MAX_PHOTO_ZOOM = 5.0f
         const val MAX_VIDEO_ZOOM = 10.0f
         const val DEFAULT_ZOOM = 1.1f
-        // Action Mode keeps its own 1.0x outer zoom lock (crop is applied in EIS).
-        private const val ACTION_MODE_OUTER_ZOOM = 1.0f
 
         const val MANUAL_SMOOTH_DURATION_SEC = 0.055f
         const val DEFAULT_PRESET_ZOOM_DURATION_SEC = 0.52f
@@ -5636,8 +4859,12 @@ class SmoothGlRenderer(
         private const val MAX_SCALED_PRESET_DURATION_SEC = 3.00f
         // Full linear zoom span (5.0x - 0.6x) used to normalize the DURATION slider for Photo Mode.
         private const val FULL_ZOOM_SPAN_PHOTO = 4.4f
-        // Full linear zoom span (10.0x - 0.6x) for Video Mode DURATION slider normalization.
+        // Full linear manual zoom span (10.0x - 0.6x) for Video Mode.
         private const val FULL_ZOOM_SPAN_VIDEO = 9.4f
+        // Preset button span used to normalize the DURATION slider fraction:
+        // Photo buttons span 0.6x..5.0x, Video preset buttons are capped at 0.6x..2.0x.
+        private const val PRESET_ZOOM_SPAN_PHOTO = 4.4f
+        private const val PRESET_ZOOM_SPAN_VIDEO = 1.4f
         const val LENS_SWITCH_FADE_SEC = 0.16f
         const val LENS_SWITCH_IN_LEAD_ZOOM = 0.82f
         // Mode Foto: hanya lompatan preset yang benar-benar jauh yang memakai
@@ -5665,10 +4892,6 @@ class SmoothGlRenderer(
         const val EIS_CROP_SCALE_WIDE = 1.30f
         const val EIS_CROP_SCALE_ULTRA = 1.20f
         
-        // Action Mode: fixed 22mm (1.375x) crop from 16mm Ultrawide sensor
-        const val ACTION_MODE_FOCAL_MM = 22.0f
-        const val ACTION_MODE_CROP_SCALE = 1.375f  // 22mm / 16mm = 1.375x
-        
         // Adaptive filter normalization limits (radians)
         const val MAX_PITCH = 0.14f       // ~8°
         const val MAX_YAW = 0.16f         // ~9°
@@ -5686,9 +4909,7 @@ class SmoothGlRenderer(
         // Roll limit (same for both lenses) — v1 path only; Limiter v2 uses LIMITER_V2_ROLL_L
         const val MAX_ROLL_RAD = 0.055f  // ~3.15°
 
-        // Normal (non-Action) Video Mode roll limit (same 0.0349 rad for both
-        // lenses). Action Mode keeps LIMITER_V2_ROLL_L and
-        // buildActionEisMatrixFromPose untouched.
+        // Normal Video Mode roll limit (same 0.0349 rad for both lenses).
         const val NORMAL_MAX_ROLL_ULTRA_RAD = 0.0349f
         const val NORMAL_MAX_ROLL_WIDE_RAD = 0.0349f
         const val NORMAL_ROLL_KNEE_FRACTION = 0.80f  // soft-knee over the last 20%
@@ -5696,10 +4917,6 @@ class SmoothGlRenderer(
         // High-pass filter tau = 1.6s for handheld shake pass-through
         const val EIS_TAU_SEC = 1.6f
         const val EIS_VELOCITY_GAIN = 0f
-
-        // Action Mode still reads a base fc scale. It is now a private constant; the
-        // old Base fc slider was removed. Current effective value = 1.0.
-        private const val ACTION_BASE_FC_SCALE = 1.0f
 
         // ------------------------------------------------------------------
         // Limiter v2.1 is the single normal-mode path (no toggle).
@@ -5711,11 +4928,6 @@ class SmoothGlRenderer(
         const val LIMITER_V2_WIDE_PITCH_L = 0.0709f
         const val LIMITER_V2_ULTRA_YAW_L = 0.0517f
         const val LIMITER_V2_ULTRA_PITCH_L = 0.0783f
-        // Action Mode keeps its exact previous limits.
-        const val LIMITER_V21_WIDE_YAW_L = 0.0634f
-        const val LIMITER_V21_WIDE_PITCH_L = 0.1393f
-        const val LIMITER_V21_ULTRA_YAW_L = 0.058f
-        const val LIMITER_V21_ULTRA_PITCH_L = 0.115f
         const val LIMITER_V2_ROLL_L = 0.0349f  // ~2.0°, replaces MAX_ROLL_RAD when v2 is ON
 
         // Per-lens/per-axis Manual cutoff defaults (Hz). Runtime sliders: 0.1–2.5,
@@ -5736,25 +4948,8 @@ class SmoothGlRenderer(
         const val AUTO_FC_ROLL_HZ = 0.80f
         const val AUTO_RS_FACTOR = 1.00f
 
-        // Velocity-adaptive cutoff (Dynamic fc) is used by Action Mode only.
-        const val DYNAMIC_FC_VELOCITY_THRESHOLD_LOW = 0.14f   // rad/s (~8°/s)
-        const val DYNAMIC_FC_VELOCITY_THRESHOLD_HIGH = 0.75f  // rad/s (~43°/s)
-        const val DYNAMIC_FC_MAX_HZ = 3.00f
-        const val DYNAMIC_FC_ENV_TAU_SEC = 0.05f  // 50 ms low-pass envelope time constant
-
-        // Action Mode EIS: dedicated heavy-damping 3-axis pure-gyroscope high-pass
-        // Pitch & Yaw: fcMin=0.16 Hz, fcMax=1.15 Hz (only during fast pans > 25°/s)
-        // Roll: fc=0.14 Hz (damps walking sway without horizon lock or drift)
-        // Black-edge safety: max(|u|,|v|) <= 0.985f via tanh soft-knee + blackEdgeGuardScale
-        // RS shear: linear only (dRollRs=0f) using 14.5 ms Ultrawide 1080p readout
-        const val ACTION_FC_MIN_HZ = 0.16f
-        const val ACTION_FC_MAX_HZ = 1.15f
-        const val ACTION_ROLL_FC_HZ = 0.14f
-        const val ACTION_DYNAMIC_FC_VELOCITY_THRESHOLD = 0.44f  // rad/s (~25°/s)
         // Safety margin for 4-corner black-edge protection (0.985 = 98.5% of half-screen)
         const val SAFE_EDGE_LIMIT = 0.985f
-        // Action Mode black-edge margin (same as SAFE_EDGE_LIMIT)
-        const val ACTION_BLACK_EDGE_MARGIN = SAFE_EDGE_LIMIT
 
         // CaptureResult timing ring. 10 s at 60 fps on both streams needs 1200
         // entries; 2048 leaves headroom for paused/GC bursts.

@@ -1,4 +1,4 @@
-#Fri Dec 18 23:06:28 WIB 2026
+#Sat Dec 19 15:48:20 WIB 2026
 base.2=/home/fynixar/Projects/smoothcam/app/build/intermediates/dex/debug/mergeProjectDexDebug/8/classes.dex
 path.2=8/classes.dex
 base.1=/home/fynixar/Projects/smoothcam/app/build/intermediates/dex/debug/mergeProjectDexDebug/0/classes.dex

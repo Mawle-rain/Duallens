@@ -10,8 +10,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Matrix as AndroidMatrix
-import android.graphics.drawable.ShapeDrawable
-import android.graphics.drawable.shapes.RoundRectShape
 import android.media.ExifInterface
 import android.media.MediaScannerConnection
 import android.hardware.Sensor
@@ -54,7 +52,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -133,10 +130,6 @@ private const val KEY_POWER_SAVE = "ui_power_save"
 private const val KEY_FPS = "ui_fps"
 private const val KEY_STREAM_1080 = "ui_stream_1080"
 
-// Action Mode settings
-private const val KEY_ACTION_MODE_ENABLED = "ui_action_mode_enabled"
-private const val KEY_SAVED_ZOOM_BEFORE_ACTION = "ui_saved_zoom_before_action"
-
 // Preset zoom animation cubic-bezier easing curve
 private const val KEY_ZOOM_EASING_X1 = "ui_zoom_easing_x1"
 private const val KEY_ZOOM_EASING_Y1 = "ui_zoom_easing_y1"
@@ -198,9 +191,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
     private lateinit var btnEis: TextView
     private lateinit var btnZoomCurve: TextView
     private lateinit var btnVideoPro: TextView
-    private lateinit var btnActionMode: TextView
-    private lateinit var layoutActionModeBar: LinearLayout
-    private lateinit var tvActionModeBadge: TextView
     private lateinit var btnPowerSave: Switch
     private lateinit var btnLogRecord: TextView
     private lateinit var layoutDebugPanel: ScrollView
@@ -334,19 +324,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
     private var fcUltraYaw = 0.92f
     private var fcUltraPitch = 0.70f
     private var fcUltraRoll = ROLL_FC_DEFAULT_HZ   // 2.00 Hz default for Ultrawide Roll
-
-    // Action Mode state (extreme stabilization with Ultrawide crop)
-    private var isActionModeEnabled = false
-    private var savedZoomBeforeActionMode: Float = 1.0f
-    private var savedIsPhotoModeBeforeAction = false
-    private var savedPowerSaveBeforeAction = false
-
-    // Action Mode Post-Stabilization state
-    private var isActionModePostStabilizing = false
-    private var actionModeRawVideoPath: String? = null
-    private lateinit var layoutPostStabilizeOverlay: LinearLayout
-    private lateinit var tvPostStabilizeStatus: TextView
-    private lateinit var postStabilizeProgressBar: android.widget.ProgressBar
 
     // Per-lens rolling-shutter calibration factors (debug sliders, 0.00 … +2.50).
     private var wideRsFactor = SmoothGlRenderer.WIDE_RS_FACTOR_DEFAULT
@@ -559,11 +536,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         renderer.setEisRollSignFlip(selectedRollSignFlip)
         renderer.setRsV2Enabled(isRsV2Enabled)
         applyEisSettingsToRenderer()
-        renderer.onActionModeUltraReady = {
-            cameraController.onActionModeUltraFrameReady()
-        }
-        renderer.setActionModeEnabled(isActionModeEnabled, SmoothGlRenderer.ACTION_MODE_CROP_SCALE)
-        cameraController.setActionModeEnabled(isActionModeEnabled, savedZoomBeforeActionMode)
 
         setupPreviewGestures()
         setupTopToolbarAndPanels()
@@ -653,9 +625,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             setPowerSaveModeEnabled(checked)
         }
         btnVideoPro = findViewById(R.id.btnVideoPro)
-        btnActionMode = findViewById(R.id.btnActionMode)
-        layoutActionModeBar = findViewById(R.id.layoutActionModeBar)
-        tvActionModeBadge = findViewById(R.id.tvActionModeBadge)
 
         layoutPhotoOutputOptions = findViewById(R.id.layoutPhotoOutputOptions)
         optRatio4_3 = findViewById(R.id.optRatio4_3)
@@ -712,82 +681,7 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         layoutPermission = findViewById(R.id.layoutPermission)
         btnGrantPermission = findViewById(R.id.btnGrantPermission)
 
-        // Create post-stabilization overlay programmatically
-        createPostStabilizeOverlay()
-
         setupDebugPanel()
-    }
-
-    private fun createPostStabilizeOverlay() {
-        layoutPostStabilizeOverlay = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#E0000000"))
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val contentContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dpToPx(32), dpToPx(24), dpToPx(32), dpToPx(24))
-            val cardBg = ShapeDrawable(RoundRectShape(floatArrayOf(16f, 16f, 16f, 16f, 16f, 16f, 16f, 16f), null, null))
-            cardBg.paint.color = Color.parseColor("#1A1C20")
-            background = cardBg
-            elevation = 8f
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.CENTER
-            }
-        }
-
-        val iconView = android.widget.ImageView(this).apply {
-            setImageResource(android.R.drawable.stat_sys_download)
-            setColorFilter(Color.parseColor("#FFD60A"))
-            layoutParams = LinearLayout.LayoutParams(dpToPx(48), dpToPx(48)).apply {
-                gravity = Gravity.CENTER
-                bottomMargin = dpToPx(16)
-            }
-        }
-
-        tvPostStabilizeStatus = TextView(this).apply {
-            text = "Menstabilkan video Action Mode..."
-            textSize = 16f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#FFFFFFFF"))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dpToPx(12)
-                gravity = Gravity.CENTER
-            }
-        }
-
-        postStabilizeProgressBar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            layoutParams = LinearLayout.LayoutParams(dpToPx(200), dpToPx(6)).apply {
-                gravity = Gravity.CENTER
-            }
-            setMax(100)
-            progress = 0
-            progressTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#FFD60A"))
-            backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#3A3D42"))
-        }
-
-        contentContainer.addView(iconView)
-        contentContainer.addView(tvPostStabilizeStatus)
-        contentContainer.addView(postStabilizeProgressBar)
-        layoutPostStabilizeOverlay.addView(contentContainer)
-
-        // Add to root view
-        val rootView = findViewById<android.view.ViewGroup>(android.R.id.content)
-        rootView.addView(layoutPostStabilizeOverlay)
     }
 
     private fun setupDebugPanel() {
@@ -1346,91 +1240,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         saveUiSettings()
     }
 
-    private fun setActionModeEnabled(enabled: Boolean) {
-        if (enabled == isActionModeEnabled) return
-
-        if (enabled) {
-            // Save current state before entering Action Mode
-            savedZoomBeforeActionMode = displayedZoom.coerceIn(
-                if (cameraController.ultrawideCameraId != null) SmoothGlRenderer.MIN_ZOOM else 1.0f,
-                if (isPhotoMode) SmoothGlRenderer.MAX_PHOTO_ZOOM else SmoothGlRenderer.MAX_VIDEO_ZOOM
-            )
-            savedIsPhotoModeBeforeAction = isPhotoMode
-            savedPowerSaveBeforeAction = isPowerSaveModeEnabled
-
-            // Switch to video mode if in photo mode
-            if (isPhotoMode) {
-                switchPhotoOrVideoMode(photo = false)
-            }
-
-            // Enable EIS for maximum Action Mode stabilization (Limiter v2.1 is always ON)
-            if (!isEisEnabled) setEisEnabledState(true)
-
-            isActionModeEnabled = true
-
-            // Hide regular zoom controls completely without leaving overlapping footprint
-            zoomControlView.setEnabled(false)
-            zoomControlView.visibility = View.GONE
-
-            // Show Action Mode badge (fixed 22mm / 1.375x crop)
-            layoutActionModeBar.visibility = View.VISIBLE
-            tvActionModeBadge.text = "ACTION 22mm (1.375x)"
-
-            // Set up Action Mode post-stabilization callbacks
-            renderer.setActionModeRecordingCallbacks(
-                onStart = { },
-                onStop = { rawPath ->
-                    // Start post-stabilization on background thread
-                    startActionModePostStabilization(rawPath)
-                }
-            )
-
-            // Arm renderer first (waits for first valid stUltra frame before switching & closing Wide),
-            // then instruct Camera2Controller to open/stream UltraSlot first.
-            if (::renderer.isInitialized) {
-                renderer.setActionModeEnabled(true, SmoothGlRenderer.ACTION_MODE_CROP_SCALE)
-            }
-            if (::cameraController.isInitialized) {
-                cameraController.setActionModeEnabled(true, zoomOverride = savedZoomBeforeActionMode)
-            }
-        } else {
-            isActionModeEnabled = false
-
-            // Hide Action Mode badge and restore regular zoom controls
-            layoutActionModeBar.visibility = View.GONE
-            zoomControlView.setEnabled(true)
-            zoomControlView.visibility = if (isCalibrationMode) View.GONE else View.VISIBLE
-
-            // Restore target zoom saved before entering Action Mode (e.g. 1.0f)
-            manualTargetZoom = savedZoomBeforeActionMode.coerceIn(
-                if (cameraController.ultrawideCameraId != null) SmoothGlRenderer.MIN_ZOOM else 1.0f,
-                if (isPhotoMode) SmoothGlRenderer.MAX_PHOTO_ZOOM else SmoothGlRenderer.MAX_VIDEO_ZOOM
-            )
-            zoomControlView.syncExternalZoom(manualTargetZoom, showHud = true)
-
-            // Unblock & wake WideSlot (ID 0) FIRST when target >= 1.0x, and keep displaying
-            // Ultra until the first valid Wide frame arrives so preview never freezes or goes blank.
-            if (::cameraController.isInitialized) {
-                cameraController.setActionModeEnabled(false, zoomOverride = manualTargetZoom)
-            }
-            if (::renderer.isInitialized) {
-                renderer.setActionModeEnabled(
-                    false,
-                    SmoothGlRenderer.ACTION_MODE_CROP_SCALE,
-                    targetZoomAfterExit = manualTargetZoom
-                )
-            }
-
-            // Restore photo mode if it was active before
-            if (savedIsPhotoModeBeforeAction && !isPhotoMode) {
-                switchPhotoOrVideoMode(photo = true)
-            }
-        }
-
-        updateToolbarButtonsUi()
-        saveUiSettings()
-    }
-
     private fun fcToProgress(fc: Float): Int {
         return ((fc - 0.1f) / 0.05f).roundToInt().coerceIn(0, 48)
     }
@@ -1518,7 +1327,7 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         )
 
         glSurfaceView.setOnTouchListener { _, event ->
-            val scaleHandled = if (!isActionModeEnabled) scaleGestureDetector.onTouchEvent(event) else false
+            val scaleHandled = scaleGestureDetector.onTouchEvent(event)
             val tapHandled = if (!scaleGestureDetector.isInProgress && event.pointerCount == 1) {
                 tapGestureDetector.onTouchEvent(event)
             } else {
@@ -1643,14 +1452,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
                 updateVideoProPanelUi()
             }
             updateToolbarButtonsUi()
-        }
-
-        btnActionMode.setOnClickListener {
-            if (cameraController.ultrawideCameraId == null) {
-                Toast.makeText(this, "Ultrawide camera not available", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            setActionModeEnabled(!isActionModeEnabled)
         }
 
         btnLogRecord.setOnClickListener {
@@ -2153,10 +1954,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             ).show()
             return
         }
-        if (photo && isActionModeEnabled) {
-            savedIsPhotoModeBeforeAction = false
-            setActionModeEnabled(false)
-        }
         isPhotoMode = photo
         zoomControlView.isVideoMode = !photo
         renderer.setPhotoModeEnabled(photo)
@@ -2217,7 +2014,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         btnEv.visibility = videoControlsVisibility
         btnPhotoOutput.visibility = if (isPhotoMode) View.VISIBLE else View.GONE
         btnVideoPro.visibility = if (isPhotoMode) View.INVISIBLE else View.VISIBLE
-        btnActionMode.visibility = if (isPhotoMode) View.INVISIBLE else View.VISIBLE
         btnLogRecord.visibility = View.VISIBLE
 
         if (isPhotoMode) {
@@ -2229,7 +2025,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             layoutEvPanel.visibility = View.GONE
             layoutVideoProPanel.visibility = View.GONE
             layoutPhotoProPanel.visibility = if (isCalibrationMode) View.GONE else View.VISIBLE
-            layoutActionModeBar.visibility = View.GONE
             zoomControlView.setEnabled(true)
             zoomControlView.visibility = if (isCalibrationMode) View.GONE else View.VISIBLE
             updatePhotoProPanelUi()
@@ -2241,17 +2036,8 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             layoutPhotoOutputOptions.visibility = View.GONE
             layoutPhotoProPanel.visibility = View.GONE
             layoutVideoProPanel.visibility = View.GONE
-            if (isActionModeEnabled) {
-                zoomControlView.setEnabled(false)
-                zoomControlView.visibility = View.GONE
-                layoutActionModeBar.visibility = if (isCalibrationMode) View.GONE else View.VISIBLE
-                // Action Mode badge text is fixed to "ACTION 1.3x (20mm)"
-                tvActionModeBadge.text = "ACTION 1.3x (20mm)"
-            } else {
-                layoutActionModeBar.visibility = View.GONE
-                zoomControlView.setEnabled(true)
-                zoomControlView.visibility = if (isCalibrationMode) View.GONE else View.VISIBLE
-            }
+            zoomControlView.setEnabled(true)
+            zoomControlView.visibility = if (isCalibrationMode) View.GONE else View.VISIBLE
         }
         updateRecordButtonUi(recording = videoRecorder.isRecording)
     }
@@ -2784,10 +2570,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
 
         isPowerSaveModeEnabled = prefs.getBoolean(KEY_POWER_SAVE, isPowerSaveModeEnabled)
 
-        isActionModeEnabled = prefs.getBoolean(KEY_ACTION_MODE_ENABLED, isActionModeEnabled)
-        savedZoomBeforeActionMode = prefs.getFloat(KEY_SAVED_ZOOM_BEFORE_ACTION, 1.0f)
-            .coerceIn(SmoothGlRenderer.MIN_ZOOM, SmoothGlRenderer.MAX_VIDEO_ZOOM)
-
         val defaultEasing = CubicBezierEasing.DEFAULT
         zoomEasing = CubicBezierEasing(
             prefs.getFloat(KEY_ZOOM_EASING_X1, defaultEasing.x1),
@@ -2842,9 +2624,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             .putInt(KEY_FPS, selectedFps)
             .putBoolean(KEY_STREAM_1080, selectedStreamSize == Camera2Controller.SIZE_1080P)
             .putInt(KEY_ZOOM_ANIM_DURATION_MS, zoomAnimDurationMs)
-            // Action Mode settings
-            .putBoolean(KEY_ACTION_MODE_ENABLED, isActionModeEnabled)
-            .putFloat(KEY_SAVED_ZOOM_BEFORE_ACTION, savedZoomBeforeActionMode)
             // Photo Pro settings
             .putString(KEY_PHOTO_PRO_TAB, activeProTab.name)
             .putInt(KEY_PHOTO_PRO_FOCUS_IDX, manualFocusIndex)
@@ -2977,164 +2756,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         }, "LogFileWriter").start()
     }
 
-    // Action Mode Post-Stabilization
-    private fun startActionModePostStabilization(rawVideoPath: String) {
-        isActionModePostStabilizing = true
-        actionModeRawVideoPath = rawVideoPath
-        
-        runOnUiThread {
-            layoutPostStabilizeOverlay.visibility = View.VISIBLE
-            tvPostStabilizeStatus.text = "Menganalisis data gerak..."
-            postStabilizeProgressBar.progress = 5
-        }
-        
-        // Get recorded data from renderer
-        val recordingData = renderer.stopActionModeRecording()
-        if (recordingData == null) {
-            runOnUiThread {
-                finishActionModePostStabilization(success = false, error = "Gagal mendapatkan data recording")
-            }
-            return
-        }
-        
-        val (rawPath, dataPair) = recordingData
-        val (frameTimestamps, gyroSamples) = dataPair
-        
-        Thread({
-            try {
-                // Phase 1: Initialize post-stabilizer
-                runOnUiThread {
-                    tvPostStabilizeStatus.text = "Menyiapkan stabilisasi..."
-                    postStabilizeProgressBar.progress = 15
-                }
-                
-                val stabilizer = ActionPostStabilizer(this)
-                
-                runOnUiThread {
-                    tvPostStabilizeStatus.text = "Memproses stabilisasi zero-phase..."
-                    postStabilizeProgressBar.progress = 30
-                }
-                
-                // Phase 2: Run post-stabilization (this does the heavy lifting)
-                val outputPath = stabilizer.stabilize(
-                    rawVideoPath = rawPath,
-                    frameTimestampsNs = frameTimestamps,
-                    gyroSamples = gyroSamples,
-                    cropScale = SmoothGlRenderer.ACTION_MODE_CROP_SCALE,
-                    rollSignFlip = renderer.eisRollSignValue == "flipped",
-                    progressCallback = object : ActionPostStabilizer.ProgressCallback {
-                        override fun onProgress(progress: Float, status: String) {
-                            runOnUiThread {
-                                postStabilizeProgressBar.progress = 30 + (progress * 0.6f).toInt()
-                                tvPostStabilizeStatus.text = status
-                            }
-                        }
-                    }
-                )
-                
-                runOnUiThread {
-                    tvPostStabilizeStatus.text = "Menyimpan ke galeri..."
-                    postStabilizeProgressBar.progress = 95
-                }
-                
-                // Phase 3: Copy audio from original and save to MediaStore
-                if (outputPath != null) {
-                    val finalPath = copyAudioAndSaveToMediaStore(rawPath, outputPath)
-                    runOnUiThread {
-                        finishActionModePostStabilization(success = true, finalPath = finalPath)
-                    }
-                } else {
-                    runOnUiThread {
-                        finishActionModePostStabilization(success = false, error = "Stabilisasi gagal")
-                    }
-                }
-                
-            } catch (e: Exception) {
-                Log.e("ActionMode", "Post-stabilization failed", e)
-                runOnUiThread {
-                    finishActionModePostStabilization(success = false, error = "Error: ${e.message}")
-                }
-            }
-        }, "ActionModePostStabilizer").start()
-    }
-    
-    private fun finishActionModePostStabilization(
-        success: Boolean,
-        finalPath: String? = null,
-        error: String? = null
-    ) {
-        // Capture fallback path BEFORE nulling it
-        val fallbackRawPath = actionModeRawVideoPath
-        isActionModePostStabilizing = false
-        actionModeRawVideoPath = null
-        
-        layoutPostStabilizeOverlay.visibility = View.GONE
-        postStabilizeProgressBar.progress = 0
-        
-        if (success) {
-            Toast.makeText(this, "Video Action Mode disimpan: $finalPath", Toast.LENGTH_LONG).show()
-        } else {
-            Toast.makeText(this, "Stabilisasi gagal: ${error ?: "Unknown error"}", Toast.LENGTH_LONG).show()
-            // Fallback: save raw video to MediaStore using captured path
-            fallbackRawPath?.let { rawPath ->
-                Thread({
-                    saveRawVideoToMediaStore(rawPath)
-                }, "SaveRawFallback").start()
-            }
-        }
-    }
-    
-    private fun copyAudioAndSaveToMediaStore(rawVideoPath: String, stabilizedVideoPath: String): String {
-        // Copy audio from raw video to stabilized video and save to MediaStore
-        // For now, return the stabilized video path - the MediaStore insert happens in ActionPostStabilizer
-        return stabilizedVideoPath
-    }
-    
-    private fun saveRawVideoToMediaStore(rawPath: String) {
-        val file = File(rawPath)
-        if (!file.exists() || file.length() == 0L) {
-            Log.e("ActionMode", "Raw video file not found or empty: $rawPath")
-            return
-        }
-        
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val fileName = "VID_ACTION_$timestamp.mp4"
-        
-        val resolver = contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/Camera")
-            put(MediaStore.Video.Media.IS_PENDING, 1)
-        }
-        
-        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: run { Log.e("ActionMode", "Failed to insert MediaStore record"); return }
-        
-        val pfd = resolver.openFileDescriptor(uri, "rw")
-            ?: run { Log.e("ActionMode", "Failed to open FileDescriptor for $uri"); return }
-        
-        try {
-            file.inputStream().copyTo(FileOutputStream(pfd.fileDescriptor))
-            Log.i("ActionMode", "Raw video copied to MediaStore temp file")
-        } catch (e: Exception) {
-            Log.e("ActionMode", "Failed to copy raw video to MediaStore", e)
-        } finally {
-            try { pfd.close() } catch (_: Exception) {}
-        }
-        
-        // Mark as ready
-        val pendingValues = ContentValues().apply {
-            put(MediaStore.Video.Media.IS_PENDING, 0)
-        }
-        resolver.update(uri, pendingValues, null, null)
-        
-        // Scan for gallery
-        MediaScannerConnection.scanFile(this, arrayOf(file.absolutePath), arrayOf("video/mp4"), null)
-        
-        Log.i("ActionMode", "Raw video saved to MediaStore: $uri")
-    }
-
     data class MetaData(
         val deviceModel: String,
         val cameraId: String,
@@ -3192,7 +2813,7 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         metaBuilder.append("view_height=${renderer.viewHeightPx}\n")
         metaBuilder.append("half_fov_x_rad=${if (renderer.isCommittedWide) renderer.wideHalfFovX else renderer.ultraHalfFovX}\n")
         metaBuilder.append("half_fov_y_rad=${if (renderer.isCommittedWide) renderer.wideHalfFovY else renderer.ultraHalfFovY}\n")
-        metaBuilder.append("crop_scale=${if (renderer.isCommittedWide) SmoothGlRenderer.EIS_CROP_SCALE_WIDE else if (renderer.isActionModeActive) renderer.actionCropScaleValue else SmoothGlRenderer.EIS_CROP_SCALE_ULTRA}\n")
+        metaBuilder.append("crop_scale=${if (renderer.isCommittedWide) SmoothGlRenderer.EIS_CROP_SCALE_WIDE else SmoothGlRenderer.EIS_CROP_SCALE_ULTRA}\n")
         metaBuilder.append("high_pass_tau_sec=${SmoothGlRenderer.EIS_TAU_SEC}\n")
         metaBuilder.append("limiter_v2=1\n")
         metaBuilder.append("limiter_v21=1\n")
@@ -3220,10 +2841,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         }
         metaBuilder.append("fps_boost=${if (cameraController.fpsBoostEnabled) 1 else 0}\n")
         metaBuilder.append("power_save_mode=${if (isPowerSaveModeEnabled) 1 else 0}\n")
-        // Action Mode settings
-        metaBuilder.append("action_mode=${if (isActionModeEnabled) "on" else "off"}\n")
-        metaBuilder.append("action_crop_scale=${SmoothGlRenderer.ACTION_MODE_CROP_SCALE}\n")
-        metaBuilder.append("wide_camera_disabled_by_action_mode=${if (isActionModeEnabled) "true" else "false"}\n")
         metaBuilder.append("fc_wide_yaw=${renderer.eisEffectiveFcWideYawValue}\n")
         metaBuilder.append("fc_wide_pitch=${renderer.eisEffectiveFcWidePitchValue}\n")
         metaBuilder.append("fc_ultra_yaw=${renderer.eisEffectiveFcUltraYawValue}\n")
@@ -3746,17 +3363,10 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             return
         }
 
-        // Use temp file for Action Mode raw recording
-        val tempFilePath = if (isActionModeEnabled) {
-            val cacheDir = cacheDir
-            File(cacheDir, "action_raw_${System.currentTimeMillis()}.mp4").absolutePath
-        } else null
-
         val inputSurface = videoRecorder.start(
             width = selectedStreamSize.width,
             height = selectedStreamSize.height,
-            fps = selectedFps,
-            outputFilePath = tempFilePath
+            fps = selectedFps
         )
         if (inputSurface == null) {
             Toast.makeText(this, "Gagal memulai perekaman video.", Toast.LENGTH_SHORT).show()
@@ -3769,11 +3379,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             width = selectedStreamSize.width,
             height = selectedStreamSize.height
         )
-        
-        // Start Action Mode recording data collection if in Action Mode
-        if (isActionModeEnabled && tempFilePath != null) {
-            renderer.startActionModeRecording(tempFilePath)
-        }
 
         cameraController.setRecordingActive(true)
         recordingUiStartElapsedMs = SystemClock.elapsedRealtime()
@@ -3788,13 +3393,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         if (!videoRecorder.isRecording) return
         mainHandler.removeCallbacks(timerTicker)
         renderer.stopRecordingSync()
-        
-        // Capture Action Mode recording data BEFORE stopping video recorder
-        // to ensure all gyro samples and frame timestamps are captured before encoder flushes
-        val actionModeRecordingData = if (isActionModeEnabled) {
-            renderer.stopActionModeRecording()
-        } else null
-        
         val savedPath = videoRecorder.stop()
         
         cameraController.setRecordingActive(false)
@@ -3802,19 +3400,7 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         tvRecordingTimer.visibility = View.GONE
         updateRecordButtonUi(recording = false)
 
-        if (isActionModeEnabled) {
-            if (actionModeRecordingData != null) {
-                val (rawPath, dataPair) = actionModeRecordingData
-                val (frameTimestamps, gyroSamples) = dataPair
-                Log.i("ActionMode", "ActionMode stop: path=$savedPath frames=${frameTimestamps.size} gyro=${gyroSamples.size}")
-                // Post-stabilization will be triggered via callback
-                // Don't show toast here, it will be shown after post-stabilization
-            } else {
-                Log.w("ActionMode", "ActionMode recording data is null - fallback to raw video")
-                // If recording data is null, fall back to raw video path
-                // The callback onActionModeRecordingStop would have been invoked with the raw path
-            }
-        } else if (savedPath != null) {
+        if (savedPath != null) {
             Toast.makeText(this, "Video tersimpan di $savedPath", Toast.LENGTH_SHORT).show()
         } else {
             Toast.makeText(this, "Gagal menyimpan video.", Toast.LENGTH_SHORT).show()
@@ -3899,11 +3485,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             btnVideoPro.setTextColor(if (videoProActive) activeGold else Color.parseColor("#FFE6B800"))
         }
 
-        // Action Mode button state
-        if (::btnActionMode.isInitialized) {
-            btnActionMode.setTextColor(if (isActionModeEnabled) activeGold else Color.parseColor("#FFE6B800"))
-        }
-
         updateDebugPanelUi()
 
         val recording = ::videoRecorder.isInitialized && videoRecorder.isRecording
@@ -3962,7 +3543,6 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         renderer.setEisRollSignFlip(selectedRollSignFlip)
         renderer.setRsV2Enabled(isRsV2Enabled)
         applyEisSettingsToRenderer()
-        renderer.setActionModeEnabled(isActionModeEnabled, SmoothGlRenderer.ACTION_MODE_CROP_SCALE)
         
         // Update display rotation for gyro axis remapping
         updateDisplayRotation()
@@ -4144,21 +3724,16 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
         val sWide = wideSurface ?: return
         val sUltra = ultraSurface ?: return
         if (!sWide.isValid || !sUltra.isValid) return
-        val initialLens = if (isActionModeEnabled || displayedZoom < 1.0f) {
+        val initialLens = if (displayedZoom < 1.0f) {
             Camera2Controller.Lens.ULTRAWIDE
         } else {
             Camera2Controller.Lens.WIDE
-        }
-        val initialZoom = if (isActionModeEnabled) {
-            SmoothGlRenderer.MIN_ZOOM
-        } else {
-            displayedZoom
         }
         cameraController.start(
             wideSurface = sWide,
             ultraSurface = sUltra,
             initialLens = initialLens,
-            initialZoom = initialZoom,
+            initialZoom = displayedZoom,
             streamSize = selectedStreamSize,
             fps = selectedFps
         )
@@ -4174,8 +3749,7 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             return
         }
 
-        val actionDisplayActive = ::renderer.isInitialized && renderer.isActionModeDisplayActive
-        val isUltra = actionDisplayActive || displayedZoom < 1.0f
+        val isUltra = displayedZoom < 1.0f
         val lensName = if (isUltra) "ULTRA" else "WIDE"
         val lensId = if (isUltra) {
             cameraController.ultrawideCameraId ?: cameraController.wideCameraId
@@ -4183,17 +3757,12 @@ class MainActivity : AppCompatActivity(), Camera2Controller.Listener {
             cameraController.wideCameraId
         }
 
-        val effectiveZoom = if (actionDisplayActive) 1.0f else displayedZoom
-        val displayTenths = if (!actionDisplayActive && effectiveZoom < 1.0f) {
-            floor(effectiveZoom * 10f + 0.05f).toInt().coerceIn(6, 9)
+        val displayTenths = if (displayedZoom < 1.0f) {
+            floor(displayedZoom * 10f + 0.05f).toInt().coerceIn(6, 9)
         } else {
-            (effectiveZoom * 10f).roundToInt().coerceIn(10, 50)
+            (displayedZoom * 10f).roundToInt().coerceIn(10, 50)
         }
-        val zoomText = if (actionDisplayActive) {
-            "Action 1.3x (20mm)"
-        } else {
-            String.format(Locale.US, "%.1fx", displayTenths / 10f)
-        }
+        val zoomText = String.format(Locale.US, "%.1fx", displayTenths / 10f)
 
         val modeText = when (operatingMode) {
             Camera2Controller.OperatingMode.DETECTING -> "[Mode: Probing Dual-ISP...]"

@@ -712,7 +712,6 @@ id async
 id beginning
 id blocking
 id bottom
-id btnActionMode
 id btnCalib
 id btnCalibClose
 id btnCalibReset
@@ -769,8 +768,6 @@ id ifRoom
 id image
 id info
 id italic
-id layoutActionModeBar
-id layoutActionModeFocal
 id layoutBottomActionRow
 id layoutBottomControls
 id layoutCalibPanel
@@ -804,10 +801,6 @@ id notification_main_column
 id notification_main_column_container
 id off
 id on
-id optAction16mm
-id optAction20mm
-id optAction24mm
-id optAction28mm
 id optRatio1_1
 id optRatio21_9
 id optRatio4_3
@@ -887,7 +880,6 @@ id titleDividerNoCustom
 id title_template
 id top
 id topPanel
-id tvActionModeBadge
 id tvActiveLensStatus
 id tvCalibFocus
 id tvCalibSavedSummary

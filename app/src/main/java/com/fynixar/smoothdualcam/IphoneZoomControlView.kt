@@ -382,7 +382,7 @@ class IphoneZoomControlView @JvmOverloads constructor(
         }
     }
 
-    /** Enables/disables zoom control interaction (used by Action Mode to lock zoom). */
+    /** Enables/disables zoom control interaction. */
     override fun setEnabled(enabled: Boolean) {
         if (this.isEnabled == enabled) return
         super.setEnabled(enabled)

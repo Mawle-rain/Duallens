@@ -9,7 +9,6 @@ drawable bg_record_stop
 drawable bg_shutter_photo
 drawable bg_status_pill
 drawable bg_timer_pill
-id btnActionMode
 id btnCalib
 id btnCalibClose
 id btnCalibReset
@@ -37,8 +36,6 @@ id btnZoomCurve
 id focusIndicatorView
 id glSurfaceView
 id gridOverlayView
-id layoutActionModeBar
-id layoutActionModeFocal
 id layoutBottomActionRow
 id layoutBottomControls
 id layoutCalibPanel
@@ -57,10 +54,6 @@ id layoutTopToolbar
 id layoutVideoProPanel
 id layoutZoomCurvePanel
 id layoutZoomDurationRow
-id optAction16mm
-id optAction20mm
-id optAction24mm
-id optAction28mm
 id optRatio1_1
 id optRatio21_9
 id optRatio4_3
@@ -83,7 +76,6 @@ id tabVideoProFocus
 id tabVideoProIso
 id tabVideoProShutter
 id tabVideoProWb
-id tvActionModeBadge
 id tvActiveLensStatus
 id tvCalibFocus
 id tvCalibSavedSummary

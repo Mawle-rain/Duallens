@@ -346,20 +346,6 @@ class Camera2Controller(
     var lastMeteredEv: Long = 0L
         private set
 
-    // Action Mode (extreme stabilization with Ultrawide crop)
-    @Volatile
-    var isActionModeEnabled: Boolean = false
-        private set
-
-    /** Zoom target saved before Action Mode was enabled; restored on exit. */
-    @Volatile
-    var zoomBeforeActionMode: Float = 1.0f
-        private set
-
-    /** Internal flag to block Wide slot opening during Action Mode. */
-    @Volatile
-    private var isActionModeBlockingWide: Boolean = false
-
     @Volatile
     private var focusDiopterSink: ((Float) -> Unit)? = null
 
@@ -461,18 +447,9 @@ class Camera2Controller(
             listener.onStreamSizeChanged(currentStreamSize)
             listener.onOperatingModeChanged(operatingMode, currentStreamSize)
 
-            // Open first sensor: Ultrawide directly if Action Mode is active at launch, else Wide.
-            if (isActionModeEnabled && ultrawideCameraId != null) {
-                isActionModeBlockingWide = true
-                hotSwapActiveLens = Lens.ULTRAWIDE
-                if (!ultraSlot.isBusyOrOpen()) {
-                    openSlot(ultraSlot)
-                }
-            } else {
-                isActionModeBlockingWide = false
-                if (!wideSlot.isBusyOrOpen()) {
-                    openSlot(wideSlot)
-                }
+            // Open first sensor: Wide.
+            if (!wideSlot.isBusyOrOpen()) {
+                openSlot(wideSlot)
             }
         }
     }
@@ -517,155 +494,6 @@ class Camera2Controller(
             }
         }
     }
-
-    fun setActionModeEnabled(enabled: Boolean, zoomOverride: Float? = null) {
-        if (isActionModeEnabled == enabled) return
-        val handler = backgroundHandler
-        if (handler == null) {
-            isActionModeEnabled = enabled
-            isActionModeBlockingWide = enabled
-            if (zoomOverride != null) {
-                zoomBeforeActionMode = zoomOverride
-            }
-            return
-        }
-        handler.post {
-            if (!isStarted) {
-                isActionModeEnabled = enabled
-                isActionModeBlockingWide = enabled
-                if (zoomOverride != null) {
-                    zoomBeforeActionMode = zoomOverride
-                }
-                return@post
-            }
-
-            if (enabled) {
-                // Save zoom before entering Action Mode
-                zoomBeforeActionMode = (zoomOverride ?: currentZoomForIsp).coerceIn(
-                    if (ultrawideCameraId != null) SmoothGlRenderer.MIN_ZOOM else 1.0f,
-                    SmoothGlRenderer.MAX_VIDEO_ZOOM
-                )
-
-                // Cancel any pending timers that might disturb lens state
-                cancelAllPowerTimersLocked()
-                isPassiveLensInStandby = false
-                isPassiveLensWakingUp = false
-                passiveLensInStandbyType = null
-                isActionModeEnabled = true
-
-                // Force target lens to Ultrawide
-                hotSwapActiveLens = Lens.ULTRAWIDE
-                hotSwapPendingLens = null
-                hotSwapRetryCount = 0
-
-                // Lock ISP target state to Ultrawide
-                currentZoomForIsp = MIN_ULTRA_ZOOM
-                targetZoomHintForIsp = MIN_ULTRA_ZOOM
-                appliedWideActiveIsp = false
-                appliedUltraActiveIsp = true
-                appliedWideIspZoom = 1.0f
-                appliedUltraIspZoom = 1.0f
-                lastNotifiedWideActiveIsp = false
-                lastNotifiedUltraActiveIsp = true
-
-                if (operatingMode == OperatingMode.FAST_HOT_SWAP &&
-                    wideSlot.isBusyOrOpen() &&
-                    !ultraSlot.isBusyOrOpen()
-                ) {
-                    // Single-ISP hardware cannot open ultraSlot while wideSlot is open
-                    isActionModeBlockingWide = true
-                    performHotSwapLocked(Lens.ULTRAWIDE)
-                } else {
-                    // Dual-ISP / Detecting: keep wideSlot streaming until stUltra delivers
-                    // its first valid frame (onActionModeUltraFrameReady), so preview never freezes!
-                    isActionModeBlockingWide = false
-                    if (ultraSlot.device == null && !ultraSlot.isOpening) {
-                        openSlot(ultraSlot)
-                    } else if (ultraSlot.device != null && ultraSlot.session == null && !ultraSlot.isClosing) {
-                        createPreviewSession(ultraSlot)
-                    } else if (ultraSlot.device != null && ultraSlot.session != null && !ultraSlot.isClosing) {
-                        updateRepeatingRequest(ultraSlot)
-                    }
-                }
-            } else {
-                // Action Mode OFF: Unblock Wide slot FIRST so requests build with Action Mode OFF
-                isActionModeEnabled = false
-                isActionModeBlockingWide = false
-
-                val restoredZoom = (zoomOverride ?: zoomBeforeActionMode).coerceIn(
-                    if (ultrawideCameraId != null) SmoothGlRenderer.MIN_ZOOM else 1.0f,
-                    SmoothGlRenderer.MAX_VIDEO_ZOOM
-                )
-                currentZoomForIsp = restoredZoom
-                targetZoomHintForIsp = restoredZoom
-                appliedWideActiveIsp = restoredZoom >= 1.0f
-                appliedUltraActiveIsp = isUltraIspWarmNeeded(restoredZoom, restoredZoom)
-                appliedWideIspZoom = computeDesiredWideIspZoom(restoredZoom, restoredZoom)
-                appliedUltraIspZoom = computeDesiredUltraIspZoom()
-                lastNotifiedWideActiveIsp = appliedWideActiveIsp
-                lastNotifiedUltraActiveIsp = appliedUltraActiveIsp
-
-                if (restoredZoom >= 1.0f) {
-                    hotSwapActiveLens = Lens.WIDE
-                    if (operatingMode == OperatingMode.FAST_HOT_SWAP && ultraSlot.isBusyOrOpen()) {
-                        performHotSwapLocked(Lens.WIDE)
-                    } else {
-                        if (wideSlot.device == null && !wideSlot.isOpening) {
-                            openSlot(wideSlot)
-                        } else if (wideSlot.device != null && wideSlot.session == null && !wideSlot.isClosing) {
-                            createPreviewSession(wideSlot)
-                        } else if (wideSlot.device != null && wideSlot.session != null && !wideSlot.isClosing) {
-                            updateRepeatingRequest(wideSlot)
-                        }
-                        if (ultraSlot.device != null && ultraSlot.session != null && !ultraSlot.isClosing) {
-                            updateRepeatingRequest(ultraSlot)
-                        }
-                    }
-                } else {
-                    hotSwapActiveLens = Lens.ULTRAWIDE
-                    if (ultraSlot.device == null && !ultraSlot.isOpening) {
-                        openSlot(ultraSlot)
-                    } else if (ultraSlot.device != null && ultraSlot.session == null && !ultraSlot.isClosing) {
-                        createPreviewSession(ultraSlot)
-                    } else if (ultraSlot.device != null && ultraSlot.session != null && !ultraSlot.isClosing) {
-                        updateRepeatingRequest(ultraSlot)
-                    }
-                    if (!powerSaveModeEnabled &&
-                        operatingMode != OperatingMode.FAST_HOT_SWAP &&
-                        wideSlot.device == null && !wideSlot.isOpening
-                    ) {
-                        openSlot(wideSlot)
-                    }
-                }
-
-                cancelAllPowerTimersLocked()
-                if (powerSaveModeEnabled) {
-                    startIdleTimerLocked()
-                } else {
-                    isPassiveLensInStandby = false
-                    passiveLensInStandbyType = null
-                }
-            }
-        }
-    }
-
-    /**
-     * Called once SmoothGlRenderer receives the first fresh valid stUltra frame after
-     * Action Mode is turned ON. Safely closes wideSlot and locks it closed.
-     */
-    fun onActionModeUltraFrameReady() {
-        val handler = backgroundHandler ?: return
-        handler.post {
-            if (!isStarted || !isActionModeEnabled) return@post
-            isActionModeBlockingWide = true
-            if (wideSlot.device != null && !wideSlot.isClosing) {
-                closeSlotFast(wideSlot)
-            }
-        }
-    }
-
-    fun setActionModeActive(active: Boolean, zoomOverride: Float? = null) =
-        setActionModeEnabled(active, zoomOverride)
 
     fun setCalibrationMode(enabled: Boolean) {
         isCalibrationModeActive = enabled
@@ -757,7 +585,7 @@ class Camera2Controller(
                     return@Runnable
                 }
             }
-            if (!isStarted || isActionModeEnabled || isActionModeBlockingWide) return@Runnable
+            if (!isStarted) return@Runnable
             logZoomAnim(
                 "event=ispRaiseApply gen=$generation delayMs=$WIDE_ISP_RAISE_GRACE_MS " +
                     "appliedWideIsp=${fmtZoom(appliedWideIspZoom)}"
@@ -954,7 +782,7 @@ class Camera2Controller(
         }
         val handler = backgroundHandler ?: return
         handler.post {
-            if (!isStarted || isActionModeEnabled || isActionModeBlockingWide) return@post
+            if (!isStarted) return@post
             if (dragging) {
                 synchronized(zoomAnimLock) {
                     hasPendingZoomSettle = true
@@ -1106,7 +934,6 @@ class Camera2Controller(
             cancelPendingSettleTimer()
         }
         val handler = backgroundHandler ?: return
-        if (isActionModeEnabled) return
 
         val effectiveAnimationDurationMs = if (isPresetAnimation && animationDurationMs != null) {
             animationDurationMs.coerceIn(
@@ -1182,9 +1009,6 @@ class Camera2Controller(
                 isPresetZoomAnimating = true
             }
         }
-        if (isActionModeEnabled) {
-            return
-        }
         lastHeavyZoomRequestUptimeMs = SystemClock.uptimeMillis()
         lastDispatchedZoomTarget = targetZoom
 
@@ -1238,7 +1062,6 @@ class Camera2Controller(
     }
 
     private fun primeUltrawideForPresetZoomOutLocked(targetZoom: Float) {
-        if (isActionModeEnabled || isActionModeBlockingWide) return
         if (targetZoom >= 1.0f) return
         cancelCooldownTimerLocked()
         if (isPassiveLensInStandby && passiveLensInStandbyType == Lens.ULTRAWIDE &&
@@ -1253,9 +1076,6 @@ class Camera2Controller(
     }
 
     private fun handleLensPowerOnZoomLocked(targetZoom: Float) {
-        // In Action Mode, ignore all lens power management (locked to Ultrawide)
-        if (isActionModeEnabled || isActionModeBlockingWide) return
-
         val targetIsUltra = targetZoom < 1.0f
         val currentIsUltra = currentZoomForIsp < 1.0f
 
@@ -1415,7 +1235,7 @@ class Camera2Controller(
      * hits the wideScale >= 1.0 floor and skips the zoom-out transition, and wakes target lens early.
      */
     private fun prepareImmediateIspForTargetLocked(targetZoom: Float, isPresetAnimation: Boolean) {
-        if (!isStarted || isCalibrationModeActive || isActionModeEnabled) return
+        if (!isStarted || isCalibrationModeActive) return
 
         var wideChanged = false
         var ultraChanged = false
@@ -1516,7 +1336,6 @@ class Camera2Controller(
     }
 
     private fun applyZoomIspTransitionsLocked(deferWideIspRaise: Boolean = false) {
-        if (isActionModeEnabled || isActionModeBlockingWide) return
         val newWideActive = (currentZoomForIsp >= 1.0f) || (targetZoomHintForIsp >= 1.0f)
         val newUltraActive = isUltraIspWarmNeeded(currentZoomForIsp, targetZoomHintForIsp)
 
@@ -1603,9 +1422,9 @@ class Camera2Controller(
     private fun startIdleTimerLocked() {
         cancelAllPowerTimersLocked()
         // Power saving OFF or user is actively dragging zoom: never schedule passive-lens standby.
-        if (!powerSaveModeEnabled || isUserDraggingZoom || isActionModeEnabled) return
+        if (!powerSaveModeEnabled || isUserDraggingZoom) return
         idleTimerRunnable = Runnable {
-            if (isStarted && powerSaveModeEnabled && !isUserDraggingZoom && !isActionModeEnabled) {
+            if (isStarted && powerSaveModeEnabled && !isUserDraggingZoom) {
                 putPassiveLensToStandbyLocked()
             }
         }
@@ -1613,7 +1432,7 @@ class Camera2Controller(
     }
 
     private fun putPassiveLensToStandbyLocked() {
-        if (!powerSaveModeEnabled || isUserDraggingZoom || isActionModeEnabled) return
+        if (!powerSaveModeEnabled || isUserDraggingZoom) return
         val passiveLens = getPassiveLensLocked()
         passiveLensInStandbyType = passiveLens
         val passiveSlot = slotFor(passiveLens)
@@ -1695,16 +1514,12 @@ class Camera2Controller(
     }
 
     private fun getPassiveLensLocked(): Lens {
-        // In Action Mode, Wide is always passive (disabled)
-        if (isActionModeEnabled || isActionModeBlockingWide) return Lens.WIDE
         // Determine which lens is passive based on current/target zoom
         val isUltraActive = (currentZoomForIsp < 1.0f) || (targetZoomHintForIsp < 1.0f)
         return if (isUltraActive) Lens.WIDE else Lens.ULTRAWIDE
     }
 
     private fun getActiveLensLocked(): Lens {
-        // In Action Mode, Ultrawide is always active
-        if (isActionModeEnabled || isActionModeBlockingWide) return Lens.ULTRAWIDE
         val isUltraActive = (currentZoomForIsp < 1.0f) || (targetZoomHintForIsp < 1.0f)
         return if (isUltraActive) Lens.ULTRAWIDE else Lens.WIDE
     }
@@ -1728,19 +1543,6 @@ class Camera2Controller(
         closeImageReader(wideSlot)
         closeImageReader(ultraSlot)
         listener.onStreamSizeChanged(currentStreamSize)
-
-        if (isActionModeEnabled || isActionModeBlockingWide) {
-            if (wideSlot.device != null && !wideSlot.isClosing) {
-                closeSlotFast(wideSlot)
-            }
-            if (ultraSlot.device != null && !ultraSlot.isClosing) {
-                closeSessionSafely(ultraSlot, abortFirst = true)
-                createPreviewSession(ultraSlot)
-            } else if (!ultraSlot.isBusyOrOpen()) {
-                openSlot(ultraSlot)
-            }
-            return
-        }
 
         if (operatingMode == OperatingMode.FAST_HOT_SWAP) {
             listener.onOperatingModeChanged(operatingMode, currentStreamSize)
@@ -2291,7 +2093,6 @@ class Camera2Controller(
     }
 
     private fun openSlot(slot: CameraSlot, retryCount: Int = 0) {
-        if (slot.lens == Lens.WIDE && (isActionModeEnabled || isActionModeBlockingWide)) return
         val cameraId = slot.cameraId ?: return
         val surface = slot.surface
         if (!isStarted || surface == null || !surface.isValid) return
@@ -2328,7 +2129,6 @@ class Camera2Controller(
                         val shouldCloseImmediately = !isStarted ||
                             currentSurface == null ||
                             !currentSurface.isValid ||
-                            (slot.lens == Lens.WIDE && (isActionModeEnabled || isActionModeBlockingWide)) ||
                             (operatingMode == OperatingMode.FAST_HOT_SWAP &&
                                 hotSwapPendingLens != null &&
                                 hotSwapPendingLens != slot.lens)
@@ -2486,7 +2286,6 @@ class Camera2Controller(
     }
 
     private fun createPreviewSession(slot: CameraSlot) {
-        if (slot.lens == Lens.WIDE && (isActionModeEnabled || isActionModeBlockingWide)) return
         val camera = slot.device ?: return
         val surface = slot.surface ?: return
         val cameraId = slot.cameraId ?: return
@@ -2998,32 +2797,15 @@ class Camera2Controller(
                 val frameDur = maxOf(clampedExp, 33_333_333L).coerceAtMost(maxFrameDur)
                 set(CaptureRequest.SENSOR_FRAME_DURATION, frameDur)
             } else {
-                // Action Mode: limit max exposure time to 8ms (1/125s) with ISO up to 3200
-                // when shutter is in Auto mode, to prevent motion blur during running.
-                if (isActionModeEnabled && !isManualAe) {
-                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                    val maxExposureNs = 8_000_000L  // 8ms = 1/125s
-                    val clampedExposure = if (expRange != null) maxExposureNs.coerceIn(expRange.lower, expRange.upper) else maxExposureNs
-                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, clampedExposure)
-                    val maxIso = 3200
-                    val clampedIso = if (isoRange != null) maxIso.coerceIn(isoRange.lower, isoRange.upper) else maxIso
-                    set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
-                    val maxFrameDur =
-                        characteristics.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION)
-                            ?: 1_000_000_000L
-                    val frameDur = maxOf(clampedExposure, 33_333_333L).coerceAtMost(maxFrameDur)
-                    set(CaptureRequest.SENSOR_FRAME_DURATION, frameDur)
-                } else {
-                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    // Exposure compensation (EV) converted using each sensor's CONTROL_AE_COMPENSATION_STEP
-                    val aeStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
-                    val aeRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-                    if (aeStep != null && aeRange != null && aeStep.toFloat() > 0f) {
-                        val index = (targetEvStops / aeStep.toFloat())
-                            .roundToInt()
-                            .coerceIn(aeRange.lower, aeRange.upper)
-                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
-                    }
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                // Exposure compensation (EV) converted using each sensor's CONTROL_AE_COMPENSATION_STEP
+                val aeStep = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+                val aeRange = characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                if (aeStep != null && aeRange != null && aeStep.toFloat() > 0f) {
+                    val index = (targetEvStops / aeStep.toFloat())
+                        .roundToInt()
+                        .coerceIn(aeRange.lower, aeRange.upper)
+                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
                 }
             }
 
@@ -3232,7 +3014,6 @@ class Camera2Controller(
     private fun onSlotStreamingStarted(slot: CameraSlot) {
         if (!isStarted) return
         if (pendingStillCapture != null) return
-        if (isActionModeEnabled || isActionModeBlockingWide) return
         if (operatingMode != OperatingMode.DETECTING) return
 
         val otherSlot = if (slot.lens == Lens.WIDE) ultraSlot else wideSlot
